@@ -24,6 +24,7 @@ properties:
               - qcom,sar2130p-pcie
               - qcom,pcie-sm8650
               - qcom,pcie-sm8750
+              - qcom,shikra-pcie
           - const: qcom,pcie-sm8550
 
   reg:
@@ -44,18 +45,6 @@ properties:
     minItems: 7
     maxItems: 9
 
-  clock-names:
-    minItems: 7
-    items:
-      - const: aux # Auxiliary clock
-      - const: cfg # Configuration clock
-      - const: bus_master # Master AXI clock
-      - const: bus_slave # Slave AXI clock
-      - const: slave_q2a # Slave Q2A clock
-      - const: ddrss_sf_tbu # PCIe SF TBU clock
-      - const: noc_aggr # Aggre NoC PCIe AXI clock
-      - const: cnoc_sf_axi # Config NoC PCIe1 AXI clock
-      - const: qmip_pcie_ahb # QMIP PCIe AHB clock
 
   interrupts:
     minItems: 8
@@ -91,6 +80,38 @@ required:
 
 allOf:
   - $ref: qcom,pcie-common.yaml#
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,shikra-pcie
+    then:
+      properties:
+        clock-names:
+          items:
+            - const: aux
+            - const: cfg
+            - const: bus_master
+            - const: bus_slave
+            - const: slave_q2a
+            - const: ddrss_sf_tbu
+            - const: noc_aggr
+            - const: qmip_pcie_ahb
+    else:
+      properties:
+        clock-names:
+          minItems: 7
+          items:
+            - const: aux # Auxiliary clock
+            - const: cfg # Configuration clock
+            - const: bus_master # Master AXI clock
+            - const: bus_slave # Slave AXI clock
+            - const: slave_q2a # Slave Q2A clock
+            - const: ddrss_sf_tbu # PCIe SF TBU clock
+            - const: noc_aggr # Aggre NoC PCIe AXI clock
+            - const: cnoc_sf_axi # Config NoC PCIe1 AXI clock
+            - const: qmip_pcie_ahb # QMIP PCIe AHB clock
 
 unevaluatedProperties: false
 
