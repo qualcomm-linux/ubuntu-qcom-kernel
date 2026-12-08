@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# pkg-release.yml
+#
+# kernel.ubuntu.7.0 has no dedicated pkg-* repo of its own -- its .deb
+# packages are built here by the scheduled "Build: Canonical Kernel .deb
+# Packages" workflow (build-kernel.yml). That build already produces a
+# "release-provenance" GitHub Actions artifact on success. This workflow
+# auto-triggers off that build's completion and republishes the same
+# artifact plus a "pkg-release-check-run" check run on its own run, so it
+# emits the same signal shape the downstream release-automation hook
+# already recognizes from real pkg-* repos.
+#
+# Intentionally has no workflow_dispatch: the build this mirrors is fully
+# schedule-driven, so this stays schedule-driven too (restricted below to
+# event == 'schedule', i.e. never a manual or premerge build of the kernel).
+
+name: "Release: Kernel Provenance"
+
+on:
+  # zizmor: ignore[dangerous-triggers] -- this job never checks out or
+  # executes any code from the triggering run; it only downloads a
+  # single named artifact (release-provenance) by run-id and re-uploads
+  # it, gated below on event == 'schedule' (the nightly cron build only).
+  workflow_run:
+    workflows: ["Build: Canonical Kernel .deb Packages"]
+    types: [completed]
+
+jobs:
+  release:
+    name: Publish provenance release signal
+    if: ${{ github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'schedule' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+    steps:
+      - name: Download provenance artifact from build run
+        id: download
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-provenance
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: .
+
+      - name: Re-upload provenance artifact on this run
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-provenance
+          path: provenance.json
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Post release check run
+        if: ${{ always() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          DOWNLOAD_OUTCOME: ${{ steps.download.outcome }}
+          REPO: ${{ github.repository }}
+          DETAILS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          BUILD_RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          set -euo pipefail
+          conclusion="success"
+          if [[ "${DOWNLOAD_OUTCOME}" != "success" ]]; then
+            conclusion="failure"
+          fi
+          payload=$(jq -n \
+            --arg head_sha "${HEAD_SHA}" \
+            --arg conclusion "${conclusion}" \
+            --arg details_url "${DETAILS_URL}" \
+            --arg build_run "${BUILD_RUN_URL}" \
+            '{
+              name: "pkg-release-check-run",
+              head_sha: $head_sha,
+              status: "completed",
+              conclusion: $conclusion,
+              details_url: $details_url,
+              output: {
+                title: "pkg-release-check-run",
+                summary: ("Release check run " + $conclusion),
+                text: ("Provenance synced from build run " + $build_run)
+              }
+            }')
+          http_code=$(curl -sS -o /tmp/resp.json -w '%{http_code}' \
+            -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${REPO}/check-runs" \
+            -d "${payload}")
+          if [[ "$http_code" != "201" ]]; then
+            echo "::error::Failed to create check run (HTTP ${http_code}): $(cat /tmp/resp.json)"
+            exit 1
+          fi

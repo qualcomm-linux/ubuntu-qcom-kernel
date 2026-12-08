@@ -13,9 +13,11 @@
 #
 # Output .deb packages are uploaded ONLY to the S3 bucket
 # (qli-prd-lecore-gh-artifacts), on the lecore-production runner. No GitHub
-# Actions artifacts and no GitHub Releases are produced. A provenance entry
-# for the built source package is also pushed to qcom-distro-artifacts,
-# gated on the same condition as the S3 upload.
+# Releases are produced. A provenance entry for the built source package is
+# also pushed to qcom-distro-artifacts, gated on the same condition as the
+# S3 upload; that same provenance.json is additionally uploaded as a
+# "release-provenance" GitHub Actions artifact on this run, so pkg-release.yml
+# can pick it up once the build completes.
 
 name: "Build: Canonical Kernel .deb Packages"
 
@@ -460,6 +462,15 @@ jobs:
               git pull --rebase origin main
             done
           fi
+
+      - name: Upload kernel provenance artifact
+        if: env.BUILD_REF == 'resolute-qcom-devel' && inputs.skip_s3 != true && steps.version-suffix.outputs.applied != 'false'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-provenance
+          path: output/provenance.json
+          if-no-files-found: error
+          retention-days: 1
 
       # -----------------------------------------------------------------------
       # 9. Upload to S3 (lecore-production runner only)
