@@ -1880,8 +1880,8 @@ CONFIG_QCOM_MPM                                 policy<{'arm64': 'y'}>
 CONFIG_QCOM_PANEL_EVENT_NOTIFIER                policy<{'arm64': '-'}>
 CONFIG_QCOM_PDR_HELPERS                         policy<{'arm64': 'y'}>
 CONFIG_QCOM_PDR_MSG                             policy<{'arm64': 'y'}>
-CONFIG_QCOM_QMI_COOLING                         policy<{'arm64': 'm'}>
 CONFIG_QCOM_QMI_HELPERS                         policy<{'arm64': 'y'}>
+CONFIG_QCOM_QMI_TMD                             policy<{'arm64': 'm'}>
 CONFIG_QCOM_QPS615_PCIE_SWITCH                  policy<{'arm64': '-'}>
 CONFIG_QCOM_RPMPD                               policy<{'arm64': 'y'}>
 CONFIG_QCOM_RPROC_MINIDUMP                      policy<{'arm64': '-'}>
@@ -1954,7 +1954,6 @@ CONFIG_REGULATOR_STM32_BOOSTER                  policy<{'arm64': '-'}>
 CONFIG_REGULATOR_STM32_PWR                      policy<{'arm64': '-'}>
 CONFIG_REGULATOR_STM32_VREFBUF                  policy<{'arm64': '-'}>
 CONFIG_REGULATOR_SUN20I                         policy<{'arm64': '-'}>
-CONFIG_REMOTEPROC_THERMAL                       policy<{'arm64': 'y'}>
 CONFIG_RENESAS_DMA                              policy<{'arm64': '-'}>
 CONFIG_RENESAS_ETHER_SWITCH                     policy<{'arm64': '-'}>
 CONFIG_RENESAS_GEN4_PTP                         policy<{'arm64': '-'}>
