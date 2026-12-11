@@ -208,6 +208,7 @@ enum platform_inst_fw_cap_type {
 	SLICE_MODE,
 	SLICE_MAX_BYTES,
 	SLICE_MAX_MB,
+	TIME_DELTA_BASED_RC,
 	INST_FW_CAP_MAX,
 };
 
