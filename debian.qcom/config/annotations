@@ -2036,6 +2036,10 @@ CONFIG_RTC_DRV_MV                               policy<{'arm64': '-'}>
 CONFIG_RTC_DRV_MXC                              policy<{'arm64': '-'}>
 CONFIG_RTC_DRV_MXC_V2                           policy<{'arm64': '-'}>
 CONFIG_RTC_DRV_NVIDIA_VRS10                     policy<{'arm64': '-'}>
+
+CONFIG_RTC_DRV_QCOM_GLINK                       policy<{'arm64': 'm'}>
+CONFIG_RTC_DRV_QCOM_GLINK                       note<'new driver for RTC exposed via PMIC GLINK on Glymur & Hamoa/X1E80100'>
+
 CONFIG_RTC_DRV_RENESAS_RTCA3                    policy<{'arm64': '-'}>
 CONFIG_RTC_DRV_RTD119X                          policy<{'arm64': '-'}>
 CONFIG_RTC_DRV_S32G                             policy<{'arm64': '-'}>
