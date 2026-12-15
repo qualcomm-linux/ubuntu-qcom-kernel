@@ -23,6 +23,7 @@
 #include <dt-bindings/power/qcom-rpmpd.h>
 #include <dt-bindings/soc/qcom,gpr.h>
 #include <dt-bindings/soc/qcom,rpmh-rsc.h>
+#include <dt-bindings/thermal/qcom,pas.h>
 #include <dt-bindings/thermal/thermal.h>
 
 / {
@@ -7936,6 +7937,8 @@
 			qcom,smem-states = <&smp2p_cdsp0_out 0>;
 			qcom,smem-state-names = "stop";
 
+			#cooling-cells = <3>;
+
 			status = "disabled";
 
 			glink-edge {
@@ -8028,14 +8031,6 @@
 					};
 				};
 			};
-
-			cooling {
-				compatible = "qcom,qmi-cooling-cdsp";
-					cdsp_sw0: cdsp_sw {
-						label = "cdsp_sw";
-						#cooling-cells = <2>;
-					};
-			};
 		};
 
 		nspb_noc: interconnect@2a0c0000 {
@@ -8074,6 +8069,8 @@
 
 			qcom,smem-states = <&smp2p_cdsp1_out 0>;
 			qcom,smem-state-names = "stop";
+
+			#cooling-cells = <3>;
 
 			status = "disabled";
 
@@ -8182,15 +8179,6 @@
 						dma-coherent;
 					};
 				};
-			};
-
-
-			cooling {
-				compatible = "qcom,qmi-cooling-cdsp";
-					cdsp_sw1: cdsp_sw {
-						label = "cdsp_sw";
-						#cooling-cells = <2>;
-					};
 			};
 		};
 
@@ -8932,8 +8920,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&nsp_0_0_0_alert0>;
-					cooling-device = <&cdsp_sw0
-							THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&remoteproc_cdsp0 QCOM_TMD_CDSP_SW
+							 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -8960,8 +8948,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&nsp_0_1_0_alert0>;
-					cooling-device = <&cdsp_sw0
-							THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&remoteproc_cdsp0 QCOM_TMD_CDSP_SW
+							 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -8988,8 +8976,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&nsp_0_2_0_alert0>;
-					cooling-device = <&cdsp_sw0
-							THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&remoteproc_cdsp0 QCOM_TMD_CDSP_SW
+							 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -9016,8 +9004,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&nsp_1_0_0_alert0>;
-					cooling-device = <&cdsp_sw1
-							THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&remoteproc_cdsp1 QCOM_TMD_CDSP_SW
+							 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -9044,8 +9032,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&nsp_1_1_0_alert0>;
-					cooling-device = <&cdsp_sw1
-							THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&remoteproc_cdsp1 QCOM_TMD_CDSP_SW
+							 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -9072,8 +9060,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&nsp_1_2_0_alert0>;
-					cooling-device = <&cdsp_sw1
-							THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&remoteproc_cdsp1 QCOM_TMD_CDSP_SW
+							 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -9234,8 +9222,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&nsp_0_0_1_alert0>;
-					cooling-device = <&cdsp_sw0
-							THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&remoteproc_cdsp0 QCOM_TMD_CDSP_SW
+							 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -9262,8 +9250,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&nsp_0_1_1_alert0>;
-					cooling-device = <&cdsp_sw0
-							THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&remoteproc_cdsp0 QCOM_TMD_CDSP_SW
+							 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -9290,8 +9278,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&nsp_0_2_1_alert0>;
-					cooling-device = <&cdsp_sw0
-							THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&remoteproc_cdsp0 QCOM_TMD_CDSP_SW
+							 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -9318,8 +9306,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&nsp_1_0_1_alert0>;
-					cooling-device = <&cdsp_sw1
-							THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&remoteproc_cdsp1 QCOM_TMD_CDSP_SW
+							 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -9346,8 +9334,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&nsp_1_1_1_alert0>;
-					cooling-device = <&cdsp_sw1
-							THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&remoteproc_cdsp1 QCOM_TMD_CDSP_SW
+							 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
@@ -9374,8 +9362,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&nsp_1_2_1_alert0>;
-					cooling-device = <&cdsp_sw1
-							THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&remoteproc_cdsp1 QCOM_TMD_CDSP_SW
+							 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
