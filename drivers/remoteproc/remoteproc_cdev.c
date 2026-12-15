@@ -65,8 +65,8 @@ static long rproc_device_ioctl(struct file *filp, unsigned int ioctl, unsigned l
 
 		break;
 	default:
-		dev_err(&rproc->dev, "Unsupported ioctl\n");
-		return -EINVAL;
+		dev_warn_once(&rproc->dev, "Unsupported ioctl: %#x\n", ioctl);
+		return -ENOTTY;
 	}
 
 	return 0;
