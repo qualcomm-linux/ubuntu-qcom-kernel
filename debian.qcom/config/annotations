@@ -99,6 +99,9 @@ CONFIG_NUMA_BALANCING_DEFAULT_ENABLED           note<'TODO: update note'>
 CONFIG_PREEMPT_DYNAMIC                          policy<{'arm64': 'y', 'arm64-qcom-rt': 'n'}>
 CONFIG_PREEMPT_DYNAMIC                          note<'TODO: update note'>
 
+CONFIG_QCOM_PAS                                 policy<{'arm64': 'm'}>
+CONFIG_QCOM_PAS                                 note<'Required by iris/remoteproc PAS firmware loading'>
+
 CONFIG_RCU_LAZY                                 policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
 CONFIG_RCU_LAZY                                 note<'TODO: update note'>
 
