@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: BSD-3-Clause
+#
+# propagate-lts.yml
+#
+# Propagates PRs merged into qualcomm-linux/kernel qcom-6.18.y onto
+# resolute-qcom-devel (Kernel change propagation proposal, 14 Dec MoM).
+#
+# How it works
+# ────────────
+# scripts/propagate-lts.py lists qcom-6.18.y PRs merged since --since that were
+# not propagated yet, and for each one cherry-picks (-x) its commits onto a
+# worktree of resolute-qcom-devel. It folds dependent qcom-6.18.y PRs into the
+# same propagation PR:
+#
+#   * explicit  - "Depends-on: #N" / ".../pull/N" in the source PR body
+#   * stacked   - commits of the PR that were merged through another PR
+#   * conflict  - earlier qcom-6.18.y PRs, missing on devel, that touch the
+#                 files the cherry-pick conflicts on
+#   * missing   - PRs adding DT files that the picked DT includes/Makefile
+#                 entries reference but devel does not have
+#
+# Kconfig fragment/defconfig changes are translated into a separate
+# debian.qcom/config/annotations commit.
+#
+#   * Applies cleanly -> branch propagate/qcom-6.18.y/pr-<N> + PR to devel
+#                        (premerge-pr.yml / distro-validation.yml run as usual).
+#   * Still conflicts -> nothing is pushed; a propagation-conflict issue is
+#                        assigned to the source PR author.
+#
+# dry_run (default for manual runs and while vars.PROPAGATION_MODE != 'apply')
+# only produces the report artifact.
+#
+# Secrets / variables
+#   PROPAGATION_TOKEN       bot token: contents/pull-requests/issues write here,
+#                           read on qualcomm-linux/kernel. GITHUB_TOKEN is not
+#                           used for pushes so the created PRs trigger CI.
+#   PROPAGATION_MODE        'apply' to let scheduled runs create PRs/issues.
+#   PROPAGATION_AUTOMERGE   'false' during an Ubuntu freeze: PRs are labelled
+#                           held-freeze and auto-merge is not enabled.
+
+name: "Propagate qcom-6.18.y to resolute-qcom-devel"
+
+on:
+  schedule:
+    - cron: "0 */4 * * *"
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "qcom-6.18.y PR number(s), space separated. Empty = discover merged PRs since 'since'."
+        required: false
+        default: ""
+        type: string
+      since:
+        description: "Discovery window (YYYY-MM-DD) when 'pr' is empty."
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Only produce the report (no branches, PRs or issues)."
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: propagate-lts
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: qualcomm-linux/kernel
+  SOURCE_BRANCH: qcom-6.18.y
+  TARGET_BRANCH: resolute-qcom-devel
+
+jobs:
+  propagate:
+    name: "Propagate ${{ inputs.pr || 'merged PRs' }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - name: Resolve mode
+        id: mode
+        env:
+          EVENT: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          MODE: ${{ vars.PROPAGATION_MODE }}
+          SINCE: ${{ inputs.since }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            apply=$([ "$DRY_RUN" = "false" ] && echo true || echo false)
+          else
+            apply=$([ "$MODE" = "apply" ] && echo true || echo false)
+          fi
+          echo "apply=$apply" >> "$GITHUB_OUTPUT"
+          echo "since=${SINCE:-$(date -u -d '-7 days' +%F)}" >> "$GITHUB_OUTPUT"
+
+      # Blobless clone: the cherry-picks fetch only the blobs they touch.
+      - name: Checkout ubuntu-qcom-kernel
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          token: ${{ steps.mode.outputs.apply == 'true' && secrets.PROPAGATION_TOKEN || github.token }}
+
+      - name: Fetch target and source branches
+        run: |
+          git fetch --filter=blob:none origin "+refs/heads/$TARGET_BRANCH:refs/remotes/origin/$TARGET_BRANCH"
+          git remote add lts "https://github.com/$SOURCE_REPO.git"
+          git config remote.lts.promisor true
+          git config remote.lts.partialclonefilter blob:none
+          git fetch --filter=blob:none lts "+refs/heads/$SOURCE_BRANCH:refs/remotes/lts/$SOURCE_BRANCH"
+
+      - name: Propagate
+        id: propagate
+        env:
+          GH_TOKEN: ${{ steps.mode.outputs.apply == 'true' && secrets.PROPAGATION_TOKEN || github.token }}
+          PRS: ${{ inputs.pr }}
+          SINCE: ${{ steps.mode.outputs.since }}
+          APPLY: ${{ steps.mode.outputs.apply }}
+        run: |
+          args=(--source-repo "$SOURCE_REPO" --source-branch "$SOURCE_BRANCH"
+                --repo "$GITHUB_REPOSITORY" --target-branch "$TARGET_BRANCH"
+                --exclude-file scripts/propagate-lts-exclude.txt
+                --report-dir "$RUNNER_TEMP/propagation")
+          if [ -n "$PRS" ]; then
+            for n in $PRS; do args+=(--pr "${n#\#}"); done
+          else
+            args+=(--since "$SINCE")
+          fi
+          [ "$APPLY" = "true" ] && args+=(--apply) || args+=(--dry-run)
+          python3 scripts/propagate-lts.py "${args[@]}"
+          cat "$RUNNER_TEMP"/propagation/pr-*.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+
+      - name: Enable auto-merge
+        if: steps.mode.outputs.apply == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PROPAGATION_TOKEN }}
+          AUTOMERGE: ${{ vars.PROPAGATION_AUTOMERGE }}
+        run: |
+          jq -r '.[] | select(.result == "pr") | .branch' "$RUNNER_TEMP/propagation/results.json" |
+          while read -r branch; do
+            if [ "$AUTOMERGE" = "false" ]; then
+              gh pr edit "$branch" --repo "$GITHUB_REPOSITORY" --add-label held-freeze
+            else
+              gh pr merge "$branch" --repo "$GITHUB_REPOSITORY" --auto --merge ||
+                echo "::warning::auto-merge not enabled for $branch"
+            fi
+          done
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: propagation-report
+          path: ${{ runner.temp }}/propagation
+          if-no-files-found: ignore
