@@ -1,0 +1,5 @@
+# Paths that propagate-lts.py never carries from qcom-6.18.y onto
+# resolute-qcom-devel: fnmatch globs, one per line. A commit is skipped only
+# when every file it touches matches. Use it for targets that are not POR on
+# Ubuntu 26.04; per-PR opt-out is the no-ubuntu-propagate label instead.
+.github/*
