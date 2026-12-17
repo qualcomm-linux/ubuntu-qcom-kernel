@@ -377,8 +377,7 @@ int amdgpu_uvd_sw_fini(struct amdgpu_device *adev)
 	void *addr = amdgpu_bo_kptr(adev->uvd.ib_bo);
 	int i, j;
 
-	if (adev->uvd.entity.rq)
-		drm_sched_entity_destroy(&adev->uvd.entity);
+	drm_sched_entity_destroy(&adev->uvd.entity);
 
 	for (j = 0; j < adev->uvd.num_uvd_inst; ++j) {
 		if (adev->uvd.harvest_config & (1 << j))
@@ -519,7 +518,7 @@ int amdgpu_uvd_resume(struct amdgpu_device *adev)
 			memset_io(ptr, 0, size);
 			/* to restore uvd fence seq */
 			if (adev->uvd.inst[i].ring.fence_drv.initialized)
-				amdgpu_fence_driver_force_completion(&adev->uvd.inst[i].ring, NULL);
+				amdgpu_fence_driver_force_completion(&adev->uvd.inst[i].ring);
 		}
 	}
 	return 0;

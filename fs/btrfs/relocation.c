@@ -246,15 +246,14 @@ static struct btrfs_backref_node *walk_down_backref(
 
 static bool reloc_root_is_dead(const struct btrfs_root *root)
 {
-	if (test_bit(BTRFS_ROOT_DEAD_RELOC_TREE, &root->state))
-		return true;
 	/*
-	 * Pairs with set_bit/clear_bit in clear_reloc_root() and
-	 * btrfs_update_reloc_root(). We need to see the updated bit before
-	 * trying to access root->reloc_root in our callers.
+	 * Pair with set_bit/clear_bit in clean_dirty_subvols and
+	 * btrfs_update_reloc_root. We need to see the updated bit before
+	 * trying to access reloc_root
 	 */
 	smp_rmb();
-
+	if (test_bit(BTRFS_ROOT_DEAD_RELOC_TREE, &root->state))
+		return true;
 	return false;
 }
 
@@ -1451,17 +1450,6 @@ static int insert_dirty_subvol(struct btrfs_trans_handle *trans,
 	return 0;
 }
 
-static void clear_reloc_root(struct btrfs_root *root)
-{
-	root->reloc_root = NULL;
-	/*
-	 * Need barrier to ensure clear_bit() only happens after
-	 * root->reloc_root = NULL. Pairs with have_reloc_root().
-	 */
-	smp_wmb();
-	clear_bit(BTRFS_ROOT_DEAD_RELOC_TREE, &root->state);
-}
-
 static int clean_dirty_subvols(struct reloc_control *rc)
 {
 	struct btrfs_root *root;
@@ -1476,7 +1464,13 @@ static int clean_dirty_subvols(struct reloc_control *rc)
 			struct btrfs_root *reloc_root = root->reloc_root;
 
 			list_del_init(&root->reloc_dirty_list);
-			clear_reloc_root(root);
+			root->reloc_root = NULL;
+			/*
+			 * Need barrier to ensure clear_bit() only happens after
+			 * root->reloc_root = NULL. Pairs with have_reloc_root.
+			 */
+			smp_wmb();
+			clear_bit(BTRFS_ROOT_DEAD_RELOC_TREE, &root->state);
 			if (reloc_root) {
 				/*
 				 * btrfs_drop_snapshot drops our ref we hold for
@@ -1861,39 +1855,21 @@ again:
 				goto out;
 			}
 			ret = merge_reloc_root(rc, root);
+			btrfs_put_root(root);
 			if (ret) {
-				/*
-				 * Clear the reloc root since below we will call
-				 * free_reloc_roots(), otherwise we leave
-				 * root->reloc_root pointing to a freed reloc
-				 * root and trigger a use-after-free during
-				 * unmount or elsewhere.
-				 */
-				clear_reloc_root(root);
-				btrfs_put_root(root);
-				/*
-				 * We are adding the reloc_root to the local
-				 * reloc_roots list, so we add a ref for this
-				 * list which will be dropped below by the call
-				 * to free_reloc_roots().
-				 */
-				if (list_empty(&reloc_root->root_list)) {
+				if (list_empty(&reloc_root->root_list))
 					list_add_tail(&reloc_root->root_list,
 						      &reloc_roots);
-					btrfs_grab_root(reloc_root);
-				}
-				/* Now drop the ref for root->reloc_root. */
-				btrfs_put_root(reloc_root);
 				goto out;
 			}
-			btrfs_put_root(root);
 		} else {
 			if (!IS_ERR(root)) {
 				if (root->reloc_root == reloc_root) {
-					clear_reloc_root(root);
-					/* Drop the ref for root->reloc_root. */
+					root->reloc_root = NULL;
 					btrfs_put_root(reloc_root);
 				}
+				clear_bit(BTRFS_ROOT_DEAD_RELOC_TREE,
+					  &root->state);
 				btrfs_put_root(root);
 			}
 

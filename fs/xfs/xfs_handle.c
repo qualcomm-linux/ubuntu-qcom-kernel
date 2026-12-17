@@ -409,7 +409,7 @@ xfs_ioc_attr_list(
 	void				*buffer;
 	int				error;
 
-	if (bufsize < struct_size(alist, al_offset, 1) ||
+	if (bufsize < sizeof(struct xfs_attrlist) ||
 	    bufsize > XFS_XATTR_LIST_MAX)
 		return -EINVAL;
 

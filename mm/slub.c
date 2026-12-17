@@ -2758,28 +2758,7 @@ static inline struct slab_sheaf *alloc_empty_sheaf(struct kmem_cache *s,
 	return __alloc_empty_sheaf(s, gfp, s->sheaf_capacity);
 }
 
-static struct slab_sheaf *alloc_empty_sheaf_nolock(struct kmem_cache *s)
-{
-	struct slab_sheaf *sheaf;
-	gfp_t gfp = __GFP_ZERO;
-	size_t sheaf_size;
-
-	if (s->flags & SLAB_KMALLOC)
-		gfp |= __GFP_NO_OBJ_EXT;
-
-	sheaf_size = struct_size(sheaf, objects, s->sheaf_capacity);
-	sheaf = kmalloc_nolock(sheaf_size, gfp, NUMA_NO_NODE);
-	if (unlikely(!sheaf))
-		return NULL;
-
-	sheaf->cache = s;
-	stat(s, SHEAF_ALLOC);
-
-	return sheaf;
-}
-
-static void __free_empty_sheaf(struct kmem_cache *s, struct slab_sheaf *sheaf,
-			       unsigned int free_flags)
+static void free_empty_sheaf(struct kmem_cache *s, struct slab_sheaf *sheaf)
 {
 	/*
 	 * If the sheaf was created with __GFP_NO_OBJ_EXT flag then its
@@ -2791,18 +2770,9 @@ static void __free_empty_sheaf(struct kmem_cache *s, struct slab_sheaf *sheaf,
 		mark_obj_codetag_empty(sheaf);
 
 	VM_WARN_ON_ONCE(sheaf->size > 0);
-
-	if (unlikely(free_flags & SLAB_FREE_NOLOCK))
-		kfree_nolock(sheaf);
-	else
-		kfree(sheaf);
+	kfree(sheaf);
 
 	stat(s, SHEAF_FREE);
-}
-
-static void free_empty_sheaf(struct kmem_cache *s, struct slab_sheaf *sheaf)
-{
-	__free_empty_sheaf(s, sheaf, SLAB_FREE_DEFAULT);
 }
 
 static unsigned int
@@ -5735,8 +5705,7 @@ alloc_empty:
 	if (!allow_spin)
 		return NULL;
 
-	/* Don't wake up kswapd, it will cause deadlock under pi_lock */
-	empty = alloc_empty_sheaf(s, __GFP_NOWARN);
+	empty = alloc_empty_sheaf(s, GFP_NOWAIT);
 	if (empty)
 		goto got_empty;
 
@@ -5876,11 +5845,10 @@ empty:
  */
 static DEFINE_WAIT_OVERRIDE_MAP(kfree_rcu_sheaf_map, LD_WAIT_CONFIG);
 
-bool __kfree_rcu_sheaf(struct kmem_cache *s, void *obj, unsigned int free_flags)
+bool __kfree_rcu_sheaf(struct kmem_cache *s, void *obj)
 {
 	struct slub_percpu_sheaves *pcs;
 	struct slab_sheaf *rcu_sheaf;
-	bool allow_spin = free_flags_allow_spinning(free_flags);
 
 	if (WARN_ON_ONCE(IS_ENABLED(CONFIG_PREEMPT_RT)))
 		return false;
@@ -5893,6 +5861,7 @@ bool __kfree_rcu_sheaf(struct kmem_cache *s, void *obj, unsigned int free_flags)
 	pcs = this_cpu_ptr(s->cpu_sheaves);
 
 	if (unlikely(!pcs->rcu_free)) {
+
 		struct slab_sheaf *empty;
 		struct node_barn *barn;
 
@@ -5914,7 +5883,7 @@ bool __kfree_rcu_sheaf(struct kmem_cache *s, void *obj, unsigned int free_flags)
 			goto fail;
 		}
 
-		empty = barn_get_empty_sheaf(barn, allow_spin);
+		empty = barn_get_empty_sheaf(barn, true);
 
 		if (empty) {
 			pcs->rcu_free = empty;
@@ -5923,24 +5892,20 @@ bool __kfree_rcu_sheaf(struct kmem_cache *s, void *obj, unsigned int free_flags)
 
 		local_unlock(&s->cpu_sheaves->lock);
 
-		/* Don't wake up kswapd, it will cause deadlock under pi_lock */
-		if (allow_spin)
-			empty = alloc_empty_sheaf(s, __GFP_NOWARN);
-		else
-			empty = alloc_empty_sheaf_nolock(s);
+		empty = alloc_empty_sheaf(s, GFP_NOWAIT);
 
 		if (!empty)
 			goto fail;
 
 		if (!local_trylock(&s->cpu_sheaves->lock)) {
-			__free_empty_sheaf(s, empty, free_flags);
+			barn_put_empty_sheaf(barn, empty);
 			goto fail;
 		}
 
 		pcs = this_cpu_ptr(s->cpu_sheaves);
 
 		if (unlikely(pcs->rcu_free))
-			__free_empty_sheaf(s, empty, free_flags);
+			barn_put_empty_sheaf(barn, empty);
 		else
 			pcs->rcu_free = empty;
 	}
@@ -5958,12 +5923,6 @@ do_free:
 	if (likely(rcu_sheaf->size < s->sheaf_capacity)) {
 		rcu_sheaf = NULL;
 	} else {
-		if (unlikely(!allow_spin)) {
-			/* call_rcu() cannot be called in an unknown context */
-			rcu_sheaf->size--;
-			local_unlock(&s->cpu_sheaves->lock);
-			goto fail;
-		}
 		pcs->rcu_free = NULL;
 		rcu_sheaf->node = numa_mem_id();
 	}

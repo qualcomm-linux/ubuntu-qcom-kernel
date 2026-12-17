@@ -581,8 +581,10 @@ bool amdgpu_device_supports_boco(struct amdgpu_device *adev)
 	if (!IS_ENABLED(CONFIG_HOTPLUG_PCI_PCIE))
 		return false;
 
-	/* BOCO needs a platform power resource (_PR3) to cut the power */
-	return adev->has_pr3;
+	if (adev->has_pr3 ||
+	    ((adev->flags & AMD_IS_PX) && amdgpu_is_atpx_hybrid()))
+		return true;
+	return false;
 }
 
 /**
@@ -3461,12 +3463,6 @@ static int amdgpu_device_ip_late_init(struct amdgpu_device *adev)
 	amdgpu_device_set_cg_state(adev, AMD_CG_STATE_GATE);
 	amdgpu_device_set_pg_state(adev, AMD_PG_STATE_GATE);
 
-	r = amdgpu_dpm_reapply_umd_profile(adev);
-	if (r) {
-		dev_err(adev->dev, "Failed to restore UMD profile state: %d\n", r);
-		return r;
-	}
-
 	amdgpu_device_fill_reset_magic(adev);
 
 	r = amdgpu_device_enable_mgpu_fan_boost();
@@ -5023,11 +5019,8 @@ void amdgpu_device_fini_hw(struct amdgpu_device *adev)
 	 * before ip_fini_early to prevent kfd locking refcount issues by calling
 	 * amdgpu_amdkfd_suspend()
 	 */
-	if (pci_dev_is_disconnected(adev->pdev)) {
-		/* Drain KFD processes while kfd.dev is still valid */
-		amdgpu_amdkfd_teardown_processes(adev);
+	if (pci_dev_is_disconnected(adev->pdev))
 		amdgpu_amdkfd_device_fini_sw(adev);
-	}
 
 	amdgpu_device_ip_fini_early(adev);
 
@@ -5045,7 +5038,7 @@ void amdgpu_device_fini_hw(struct amdgpu_device *adev)
 
 void amdgpu_device_fini_sw(struct amdgpu_device *adev)
 {
-	int i;
+	int i, idx;
 	bool px;
 
 	amdgpu_device_ip_fini(adev);
@@ -5087,9 +5080,11 @@ void amdgpu_device_fini_sw(struct amdgpu_device *adev)
 	if ((adev->pdev->class >> 8) == PCI_CLASS_DISPLAY_VGA)
 		vga_client_unregister(adev->pdev);
 
-	if (adev->rmmio) {
+	if (drm_dev_enter(adev_to_drm(adev), &idx)) {
+
 		iounmap(adev->rmmio);
 		adev->rmmio = NULL;
+		drm_dev_exit(idx);
 	}
 
 	if (IS_ENABLED(CONFIG_PERF_EVENTS))
@@ -5892,7 +5887,6 @@ int amdgpu_device_pre_asic_reset(struct amdgpu_device *adev,
 {
 	int i, r = 0;
 	struct amdgpu_job *job = NULL;
-	struct dma_fence *fence = NULL;
 	struct amdgpu_device *tmp_adev = reset_context->reset_req_dev;
 	bool need_full_reset =
 		test_bit(AMDGPU_NEED_FULL_RESET, &reset_context->flags);
@@ -5905,9 +5899,6 @@ int amdgpu_device_pre_asic_reset(struct amdgpu_device *adev,
 
 	amdgpu_fence_driver_isr_toggle(adev, true);
 
-	if (job)
-		fence = &job->hw_fence->base;
-
 	/* block all schedulers and reset given job's ring */
 	for (i = 0; i < AMDGPU_MAX_RINGS; ++i) {
 		struct amdgpu_ring *ring = adev->rings[i];
@@ -5916,7 +5907,7 @@ int amdgpu_device_pre_asic_reset(struct amdgpu_device *adev,
 			continue;
 
 		/* after all hw jobs are reset, hw fence is meaningless, so force_completion */
-		amdgpu_fence_driver_force_completion(ring, fence);
+		amdgpu_fence_driver_force_completion(ring);
 	}
 
 	/*
@@ -5928,7 +5919,7 @@ int amdgpu_device_pre_asic_reset(struct amdgpu_device *adev,
 		struct amdgpu_ring *kiq_ring = &adev->gfx.kiq[i].ring;
 
 		if (kiq_ring->fence_drv.initialized && kiq_ring->sched.ready)
-			amdgpu_fence_driver_force_completion(kiq_ring, fence);
+			amdgpu_fence_driver_force_completion(kiq_ring);
 	}
 
 	/*
@@ -5941,7 +5932,7 @@ int amdgpu_device_pre_asic_reset(struct amdgpu_device *adev,
 		struct amdgpu_ring *mes_ring = &adev->mes.ring[i];
 
 		if (mes_ring->fence_drv.initialized && mes_ring->sched.ready)
-			amdgpu_fence_driver_force_completion(mes_ring, fence);
+			amdgpu_fence_driver_force_completion(mes_ring);
 	}
 
 	amdgpu_fence_driver_isr_toggle(adev, false);

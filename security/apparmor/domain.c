@@ -90,8 +90,8 @@ out:
  * If a subns profile is not to be matched should be prescreened with
  * visibility test.
  */
-static inline aa_state_t match_component(const struct aa_profile *profile,
-					 const struct aa_profile *tp,
+static inline aa_state_t match_component(struct aa_profile *profile,
+					 struct aa_profile *tp,
 					 bool stack, aa_state_t state)
 {
 	struct aa_ruleset *rules = profile->label.rules[0];
@@ -126,7 +126,7 @@ static inline aa_state_t match_component(const struct aa_profile *profile,
  * @perms should be preinitialized with allperms OR a previous permission
  *        check to be stacked.
  */
-static int label_compound_match(const struct aa_profile *profile,
+static int label_compound_match(struct aa_profile *profile,
 				struct aa_label *label, bool stack,
 				aa_state_t state, bool inview, u32 request,
 				struct aa_perms *perms)
@@ -188,7 +188,7 @@ fail:
  * @perms should be preinitialized with allperms OR a previous permission
  *        check to be stacked.
  */
-static int label_components_match(const struct aa_profile *profile,
+static int label_components_match(struct aa_profile *profile,
 				  struct aa_label *label, bool stack,
 				  aa_state_t start, bool inview, u32 request,
 				  struct aa_perms *perms)
@@ -252,7 +252,7 @@ fail:
  *
  * Returns: the state the match finished in, may be the none matching state
  */
-static int label_match(const struct aa_profile *profile, struct aa_label *label,
+static int label_match(struct aa_profile *profile, struct aa_label *label,
 		       bool stack, aa_state_t state, bool inview, u32 request,
 		       struct aa_perms *perms)
 {
@@ -286,7 +286,7 @@ static int label_match(const struct aa_profile *profile, struct aa_label *label,
  * currently only matches full label A//&B//&C or individual components A, B, C
  * not arbitrary combinations. Eg. A//&B, C
  */
-static int change_profile_perms(const struct aa_profile *profile,
+static int change_profile_perms(struct aa_profile *profile,
 				struct aa_label *target, bool stack,
 				u32 request, aa_state_t start,
 				struct aa_perms *perms)
@@ -310,12 +310,12 @@ static int change_profile_perms(const struct aa_profile *profile,
  * Returns: number of extended attributes that matched, or < 0 on error
  */
 static int aa_xattrs_match(const struct linux_binprm *bprm,
-			   const struct aa_profile *profile, aa_state_t state)
+			   struct aa_profile *profile, aa_state_t state)
 {
 	int i;
 	struct dentry *d;
 	char *value = NULL;
-	const struct aa_attachment *attach = &profile->attach;
+	struct aa_attachment *attach = &profile->attach;
 	int size, value_size = 0, ret = attach->xattr_count;
 
 	if (!bprm || !attach->xattr_count)
@@ -873,53 +873,6 @@ static struct aa_label *label_merge_wrap(struct aa_label *a, struct aa_label *b,
 	return label;
 }
 
-static bool is_profile_priv_restricted_to_stack(const struct cred *subj_cred,
-						struct aa_profile *profile)
-{
-	if (profile_unconfined(profile) && profile == profile->ns->unconfined &&
-	    aa_unprivileged_unconfined_restricted &&
-	    /* cap_capable returns false (0) if true, hence true here means
-	     * doesn't have capability and the stack will be restricted
-	     */
-	    cap_capable(current_cred(), &init_user_ns, CAP_MAC_OVERRIDE,
-			CAP_OPT_NOAUDIT))
-		return true;
-	return false;
-}
-
-static const char *stack_msg = "change_profile unprivileged unconfined converted to stacking";
-
-static struct aa_label *priv_restricted_transition(const struct cred *subj_cred,
-						   struct aa_profile *profile,
-						   const char *op, u32 request,
-						   const char *name,
-						   struct aa_label *transition,
-						   gfp_t gfp)
-{
-	if (!is_profile_priv_restricted_to_stack(subj_cred, profile))
-		return aa_get_newest_label(transition);
-
-	/* transition allowed but only via stack */
-	struct aa_label *target = label_merge_wrap(&profile->label,
-						      transition, gfp);
-	if (IS_ERR_OR_NULL(target))
-		return target;
-
-	/* doing this here is less than optimal but good enough until the
-	 * fs mediation rework lands
-	 */
-	struct aa_perms perms = {
-		.allow = request,
-		.audit = request,
-	};
-	aa_audit_file(subj_cred, profile, &perms, op,
-		      request, name, NULL, target,
-		      subj_cred->euid, stack_msg, 0,
-		      false);
-
-	return target;
-}
-
 static struct aa_label *handle_onexec(const struct cred *subj_cred,
 				      struct aa_label *label,
 				      struct aa_label *onexec, bool stack,
@@ -948,10 +901,7 @@ static struct aa_label *handle_onexec(const struct cred *subj_cred,
 	new = fn_label_build_in_scope(label, profile, GFP_KERNEL,
 			stack ? label_merge_wrap(&profile->label, onexec,
 						 GFP_KERNEL)
-			      : priv_restricted_transition(subj_cred, profile,
-						OP_CHANGE_ONEXEC, AA_MAY_ONEXEC,
-						bprm->filename, onexec,
-						GFP_KERNEL),
+			      : aa_get_newest_label(onexec),
 			profile_transition(subj_cred, profile, bprm,
 					   buffer, cond, unsafe));
 	AA_BUG(!new);
@@ -1134,8 +1084,8 @@ static struct aa_label *build_change_hat(const struct cred *subj_cred,
 	if (!hat) {
 		error = -ENOENT;
 		if (COMPLAIN_MODE(profile)) {
-			hat = __aa_new_learning_profile(profile, true, name,
-							GFP_KERNEL);
+			hat = aa_new_learning_profile(profile, true, name,
+						      GFP_KERNEL);
 			if (!hat) {
 				info = "failed null profile create";
 				error = -ENOMEM;
@@ -1173,7 +1123,6 @@ static struct aa_label *change_hat(const struct cred *subj_cred,
 	bool sibling = false;
 	const char *name, *info = NULL;
 	int i, error;
-	bool needput = false;
 
 	AA_BUG(!label);
 	AA_BUG(!hats);
@@ -1186,6 +1135,7 @@ static struct aa_label *change_hat(const struct cred *subj_cred,
 	 * the profiles and label, we can rely on the namespaces being live
 	 * and avoid incrementing their refcounts while grabbing the lock.
 	 */
+	label = aa_get_label(label);
 	ns = labels_ns(label);
 
 retry:
@@ -1193,19 +1143,15 @@ retry:
 	if (label_is_stale(label)) {
 		new = aa_get_newest_label(label);
 		new_ns = labels_ns(new);
-
-		if (needput)
-			/* aa_put_label() is safe to call when under lock */
-			aa_put_label(label);
-		label = new;
-		needput = true;
-		/* check if replaced with label in parent ns, and lock there */
 		if (new_ns != ns) {
+			aa_put_label(new);
 			mutex_unlock(&ns->lock);
 			ns = new_ns;
-			/* retry will bottom out at the root of the tree */
+			label = new;
 			goto retry;
 		}
+		aa_put_label(label);
+		label = new;
 	}
 
 	if (PROFILE_IS_HAT(labels_profile(label)))
@@ -1216,8 +1162,7 @@ retry:
 		name = hats[i];
 		label_for_each_in_scope(it, labels_ns(label), label, profile) {
 			if (sibling && PROFILE_IS_HAT(profile)) {
-				root = aa_get_profile(rcu_dereference_protected(profile->parent,
-						      mutex_is_locked(&ns->lock)));
+				root = aa_get_profile(profile->parent);
 			} else if (!sibling && !PROFILE_IS_HAT(profile)) {
 				root = aa_get_profile(profile);
 			} else {	/* conflicting change type */
@@ -1278,8 +1223,6 @@ fail:
 		}
 	}
 	mutex_unlock(&ns->lock);
-	if (needput)
-		aa_put_label(label);
 	return ERR_PTR(error);
 
 build:
@@ -1293,8 +1236,6 @@ build:
 		goto fail;
 	} /* else if (IS_ERR) build_change_hat has logged error so return new */
 	mutex_unlock(&ns->lock);
-	if (needput)
-		aa_put_label(label);
 	return new;
 }
 
@@ -1467,6 +1408,8 @@ static int change_profile_perms_wrapper(const char *op, const char *name,
 	return error;
 }
 
+static const char *stack_msg = "change_profile unprivileged unconfined converted to stacking";
+
 /**
  * aa_change_profile - perform a one-way profile transition
  * @fqname: name of profile may include namespace (NOT NULL)
@@ -1524,6 +1467,29 @@ int aa_change_profile(const char *fqname, int flags)
 			op = OP_STACK;
 		else
 			op = OP_CHANGE_PROFILE;
+	}
+
+	/* This should move to a per profile test. Requires pushing build
+	 * into callback
+	 */
+	if (!stack && unconfined(label) &&
+	    label == &labels_ns(label)->unconfined->label &&
+	    aa_unprivileged_unconfined_restricted &&
+	    /* TODO: refactor so this check is a fn */
+	    cap_capable(current_cred(), &init_user_ns, CAP_MAC_OVERRIDE,
+			CAP_OPT_NOAUDIT)) {
+		/* regardless of the request in this case apparmor
+		 * stacks against unconfined so admin set policy can't be
+		 * by-passed
+		 */
+		stack = true;
+		perms.audit = request;
+		(void) fn_for_each_in_scope(label, profile,
+				aa_audit_file(subj_cred, profile, &perms, op,
+					      request, auditname, NULL, target,
+					      GLOBAL_ROOT_UID, stack_msg, 0,
+					      false));
+		perms.audit = 0;
 	}
 
 	if (*fqname == '&') {
@@ -1596,10 +1562,7 @@ check:
 	/* stacking is always a subset, so only check the nonstack case */
 	if (!stack) {
 		new = fn_label_build_in_scope(label, profile, GFP_KERNEL,
-				priv_restricted_transition(subj_cred, profile,
-							   op, request,
-							   auditname, target,
-							   GFP_KERNEL),
+					   aa_get_label(target),
 					   aa_get_label(&profile->label));
 		if (IS_ERR_OR_NULL(new))
 			goto build_fail;

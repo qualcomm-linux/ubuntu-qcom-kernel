@@ -18,7 +18,10 @@
 #include "../internal.h"
 
 static const struct acpi_device_id acpi_cmos_rtc_ids[] = {
-	ACPI_CMOS_RTC_IDS
+	{ "PNP0B00" },
+	{ "PNP0B01" },
+	{ "PNP0B02" },
+	{}
 };
 
 bool cmos_rtc_platform_device_present;

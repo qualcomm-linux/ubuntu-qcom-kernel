@@ -84,7 +84,7 @@ unsigned long huge_anon_orders_madvise __read_mostly;
 unsigned long huge_anon_orders_inherit __read_mostly;
 static bool anon_orders_configured __initdata;
 
-static inline bool file_thp_enabled(const struct vm_area_struct *vma)
+static inline bool file_thp_enabled(struct vm_area_struct *vma)
 {
 	struct inode *inode;
 
@@ -100,67 +100,6 @@ static inline bool file_thp_enabled(const struct vm_area_struct *vma)
 		return false;
 
 	return !inode_is_open_for_write(inode) && S_ISREG(inode->i_mode);
-}
-
-static bool vma_file_bypass_thp_tuneables(const struct vm_area_struct *vma,
-		enum tva_type type)
-{
-	const bool has_huge_fault = vma->vm_ops->huge_fault;
-
-	/* MADV_COLLAPSE ignores tuneables. */
-	if (type == TVA_FORCED_COLLAPSE)
-		return true;
-	/* Huge PFN mappings are uncompactable so the policy doesn't apply. */
-	if ((vma->vm_flags & VM_PFNMAP) && has_huge_fault)
-		return true;
-	return false;
-}
-
-static bool vma_file_allow_thp_tuneables(vm_flags_t vm_flags)
-{
-	/* THP=always? */
-	if (hugepage_global_always())
-		return true;
-	/* THP=madvise and marked MADV_HUGEPAGE? */
-	if (hugepage_global_enabled() && (vm_flags & VM_HUGEPAGE))
-		return true;
-	return false;
-}
-
-static bool vma_file_check_thp_tuneables(const struct vm_area_struct *vma,
-		vm_flags_t vm_flags, enum tva_type type)
-{
-	return vma_file_bypass_thp_tuneables(vma, type) ||
-		vma_file_allow_thp_tuneables(vm_flags);
-}
-
-static bool vma_can_map_huge_file(const struct vm_area_struct *vma,
-		vm_flags_t vm_flags, enum tva_type type)
-{
-	const bool has_huge_fault = vma->vm_ops->huge_fault;
-
-	/*
-	 * Enforce THP collapse requirements as necessary. Anonymous vmas
-	 * were already handled in thp_vma_allowable_orders().
-	 */
-	if (!vma_file_check_thp_tuneables(vma, vm_flags, type))
-		return false;
-
-	switch (type) {
-	case TVA_PAGEFAULT:
-		/*
-		 * Trust that ->huge_fault() handlers know what they are doing
-		 * in fault path.
-		 */
-		return has_huge_fault;
-	case TVA_SMAPS:
-		if (has_huge_fault)
-			return true;
-		fallthrough;
-	default:
-		/* Only regular file is valid in collapse path. */
-		return file_thp_enabled(vma);
-	}
 }
 
 unsigned long __thp_vma_allowable_orders(struct vm_area_struct *vma,
@@ -235,8 +174,27 @@ unsigned long __thp_vma_allowable_orders(struct vm_area_struct *vma,
 						   vma, vma->vm_pgoff, 0,
 						   forced_collapse);
 
-	if (!vma_is_anonymous(vma))
-		return vma_can_map_huge_file(vma, vm_flags, type) ? orders : 0;
+	if (!vma_is_anonymous(vma)) {
+		/*
+		 * Enforce THP collapse requirements as necessary. Anonymous vmas
+		 * were already handled in thp_vma_allowable_orders().
+		 */
+		if (!forced_collapse &&
+		    (!hugepage_global_enabled() || (!(vm_flags & VM_HUGEPAGE) &&
+						    !hugepage_global_always())))
+			return 0;
+
+		/*
+		 * Trust that ->huge_fault() handlers know what they are doing
+		 * in fault path.
+		 */
+		if (((in_pf || smaps)) && vma->vm_ops->huge_fault)
+			return orders;
+		/* Only regular file is valid in collapse path */
+		if (((!in_pf || smaps)) && file_thp_enabled(vma))
+			return orders;
+		return 0;
+	}
 
 	if (vma_is_temporary_stack(vma))
 		return 0;
@@ -1864,8 +1822,8 @@ static void copy_huge_non_present_pmd(
 		pmd = swp_entry_to_pmd(entry);
 		if (pmd_swp_soft_dirty(*src_pmd))
 			pmd = pmd_swp_mksoft_dirty(pmd);
-		if (pmd_swp_uffd(*src_pmd))
-			pmd = pmd_swp_mkuffd(pmd);
+		if (pmd_swp_uffd_wp(*src_pmd))
+			pmd = pmd_swp_mkuffd_wp(pmd);
 		set_pmd_at(src_mm, addr, src_pmd, pmd);
 	} else if (softleaf_is_device_private(entry)) {
 		/*
@@ -1878,8 +1836,8 @@ static void copy_huge_non_present_pmd(
 
 			if (pmd_swp_soft_dirty(*src_pmd))
 				pmd = pmd_swp_mksoft_dirty(pmd);
-			if (pmd_swp_uffd(*src_pmd))
-				pmd = pmd_swp_mkuffd(pmd);
+			if (pmd_swp_uffd_wp(*src_pmd))
+				pmd = pmd_swp_mkuffd_wp(pmd);
 			set_pmd_at(src_mm, addr, src_pmd, pmd);
 		}
 
@@ -1899,7 +1857,7 @@ static void copy_huge_non_present_pmd(
 	mm_inc_nr_ptes(dst_mm);
 	pgtable_trans_huge_deposit(dst_mm, dst_pmd, pgtable);
 	if (!userfaultfd_wp(dst_vma))
-		pmd = pmd_swp_clear_uffd(pmd);
+		pmd = pmd_swp_clear_uffd_wp(pmd);
 	set_pmd_at(dst_mm, addr, dst_pmd, pmd);
 }
 
@@ -1995,7 +1953,7 @@ out_zero_page:
 	pgtable_trans_huge_deposit(dst_mm, dst_pmd, pgtable);
 	pmdp_set_wrprotect(src_mm, addr, src_pmd);
 	if (!userfaultfd_wp(dst_vma))
-		pmd = pmd_clear_uffd(pmd);
+		pmd = pmd_clear_uffd_wp(pmd);
 	pmd = pmd_wrprotect(pmd);
 set_pmd:
 	pmd = pmd_mkold(pmd);
@@ -2345,10 +2303,6 @@ bool madvise_free_huge_pmd(struct mmu_gather *tlb, struct vm_area_struct *vma,
 	}
 
 	folio = pmd_folio(orig_pmd);
-
-	if (folio_is_zone_device(folio))
-		goto out;
-
 	/*
 	 * If other processes are mapping this folio, we couldn't discard
 	 * the folio unless they all do MADV_FREE so let's skip the folio.
@@ -2517,9 +2471,9 @@ static pmd_t clear_uffd_wp_pmd(pmd_t pmd)
 	if (pmd_none(pmd))
 		return pmd;
 	if (pmd_present(pmd))
-		pmd = pmd_clear_uffd(pmd);
+		pmd = pmd_clear_uffd_wp(pmd);
 	else
-		pmd = pmd_swp_clear_uffd(pmd);
+		pmd = pmd_swp_clear_uffd_wp(pmd);
 
 	return pmd;
 }
@@ -2599,16 +2553,16 @@ static void change_non_present_huge_pmd(struct mm_struct *mm,
 	} else if (softleaf_is_device_private_write(entry)) {
 		entry = make_readable_device_private_entry(swp_offset(entry));
 		newpmd = swp_entry_to_pmd(entry);
-		if (pmd_swp_uffd(*pmd))
-			newpmd = pmd_swp_mkuffd(newpmd);
+		if (pmd_swp_uffd_wp(*pmd))
+			newpmd = pmd_swp_mkuffd_wp(newpmd);
 	} else {
 		newpmd = *pmd;
 	}
 
 	if (uffd_wp)
-		newpmd = pmd_swp_mkuffd(newpmd);
+		newpmd = pmd_swp_mkuffd_wp(newpmd);
 	else if (uffd_wp_resolve)
-		newpmd = pmd_swp_clear_uffd(newpmd);
+		newpmd = pmd_swp_clear_uffd_wp(newpmd);
 	if (!pmd_same(*pmd, newpmd))
 		set_pmd_at(mm, addr, pmd, newpmd);
 }
@@ -2689,14 +2643,14 @@ int change_huge_pmd(struct mmu_gather *tlb, struct vm_area_struct *vma,
 
 	entry = pmd_modify(oldpmd, newprot);
 	if (uffd_wp)
-		entry = pmd_mkuffd(entry);
+		entry = pmd_mkuffd_wp(entry);
 	else if (uffd_wp_resolve)
 		/*
 		 * Leave the write bit to be handled by PF interrupt
 		 * handler, then things like COW could be properly
 		 * handled.
 		 */
-		entry = pmd_clear_uffd(entry);
+		entry = pmd_clear_uffd_wp(entry);
 
 	/* See change_pte_range(). */
 	if ((cp_flags & MM_CP_TRY_CHANGE_WRITABLE) && !pmd_write(entry) &&
@@ -3039,8 +2993,8 @@ static void __split_huge_zero_page_pmd(struct vm_area_struct *vma,
 
 		entry = pfn_pte(my_zero_pfn(addr), vma->vm_page_prot);
 		entry = pte_mkspecial(entry);
-		if (pmd_uffd(old_pmd))
-			entry = pte_mkuffd(entry);
+		if (pmd_uffd_wp(old_pmd))
+			entry = pte_mkuffd_wp(entry);
 		VM_BUG_ON(!pte_none(ptep_get(pte)));
 		set_pte_at(mm, addr, pte, entry);
 		pte++;
@@ -3126,7 +3080,7 @@ static void __split_huge_pmd_locked(struct vm_area_struct *vma, pmd_t *pmd,
 		folio = page_folio(page);
 
 		soft_dirty = pmd_swp_soft_dirty(old_pmd);
-		uffd_wp = pmd_swp_uffd(old_pmd);
+		uffd_wp = pmd_swp_uffd_wp(old_pmd);
 
 		write = softleaf_is_migration_write(entry);
 		if (PageAnon(page))
@@ -3142,7 +3096,7 @@ static void __split_huge_pmd_locked(struct vm_area_struct *vma, pmd_t *pmd,
 		folio = page_folio(page);
 
 		soft_dirty = pmd_swp_soft_dirty(old_pmd);
-		uffd_wp = pmd_swp_uffd(old_pmd);
+		uffd_wp = pmd_swp_uffd_wp(old_pmd);
 
 		write = softleaf_is_device_private_write(entry);
 		anon_exclusive = PageAnonExclusive(page);
@@ -3199,7 +3153,7 @@ static void __split_huge_pmd_locked(struct vm_area_struct *vma, pmd_t *pmd,
 		write = pmd_write(old_pmd);
 		young = pmd_young(old_pmd);
 		soft_dirty = pmd_soft_dirty(old_pmd);
-		uffd_wp = pmd_uffd(old_pmd);
+		uffd_wp = pmd_uffd_wp(old_pmd);
 
 		VM_WARN_ON_FOLIO(!folio_ref_count(folio), folio);
 		VM_WARN_ON_FOLIO(!folio_test_anon(folio), folio);
@@ -3270,7 +3224,7 @@ static void __split_huge_pmd_locked(struct vm_area_struct *vma, pmd_t *pmd,
 			if (soft_dirty)
 				entry = pte_swp_mksoft_dirty(entry);
 			if (uffd_wp)
-				entry = pte_swp_mkuffd(entry);
+				entry = pte_swp_mkuffd_wp(entry);
 			VM_WARN_ON(!pte_none(ptep_get(pte + i)));
 			set_pte_at(mm, addr, pte + i, entry);
 		}
@@ -3297,7 +3251,7 @@ static void __split_huge_pmd_locked(struct vm_area_struct *vma, pmd_t *pmd,
 			if (soft_dirty)
 				entry = pte_swp_mksoft_dirty(entry);
 			if (uffd_wp)
-				entry = pte_swp_mkuffd(entry);
+				entry = pte_swp_mkuffd_wp(entry);
 			VM_WARN_ON(!pte_none(ptep_get(pte + i)));
 			set_pte_at(mm, addr, pte + i, entry);
 		}
@@ -3315,7 +3269,7 @@ static void __split_huge_pmd_locked(struct vm_area_struct *vma, pmd_t *pmd,
 		if (soft_dirty)
 			entry = pte_mksoft_dirty(entry);
 		if (uffd_wp)
-			entry = pte_mkuffd(entry);
+			entry = pte_mkuffd_wp(entry);
 
 		for (i = 0; i < HPAGE_PMD_NR; i++)
 			VM_WARN_ON(!pte_none(ptep_get(pte + i)));
@@ -4518,13 +4472,14 @@ retry:
 	/* Take pin on all head pages to avoid freeing them under us */
 	list_for_each_entry_safe(folio, next, &ds_queue->split_queue,
 							_deferred_list) {
-		/* Lost race to folio_put() or the folio is under folio_ref_freeze() */
-		if (!folio_try_get(folio)) {
-			if (!--sc->nr_to_scan)
-				break;
-			continue;
+		if (folio_try_get(folio)) {
+			folio_batch_add(&fbatch, folio);
+		} else if (folio_test_partially_mapped(folio)) {
+			/* We lost race with folio_put() */
+			folio_clear_partially_mapped(folio);
+			mod_mthp_stat(folio_order(folio),
+				      MTHP_STAT_NR_ANON_PARTIALLY_MAPPED, -1);
 		}
-		folio_batch_add(&fbatch, folio);
 		list_del_init(&folio->_deferred_list);
 		ds_queue->split_queue_len--;
 		if (!--sc->nr_to_scan)
@@ -4984,7 +4939,7 @@ int set_pmd_migration_entry(struct page_vma_mapped_walk *pvmw,
 
 		writable = pmd_write(pmdval);
 		softdirty = pmd_soft_dirty(pmdval);
-		uffd_wp = pmd_uffd(pmdval);
+		uffd_wp = pmd_uffd_wp(pmdval);
 	} else {
 		softleaf_t old_entry;
 
@@ -4993,7 +4948,7 @@ int set_pmd_migration_entry(struct page_vma_mapped_walk *pvmw,
 
 		writable = softleaf_is_device_private_write(old_entry);
 		softdirty = pmd_swp_soft_dirty(pmdval);
-		uffd_wp = pmd_swp_uffd(pmdval);
+		uffd_wp = pmd_swp_uffd_wp(pmdval);
 	}
 
 	/* See folio_try_share_anon_rmap_pmd(): invalidate PMD first. */
@@ -5024,7 +4979,7 @@ int set_pmd_migration_entry(struct page_vma_mapped_walk *pvmw,
 	if (softdirty)
 		pmdswp = pmd_swp_mksoft_dirty(pmdswp);
 	if (uffd_wp)
-		pmdswp = pmd_swp_mkuffd(pmdswp);
+		pmdswp = pmd_swp_mkuffd_wp(pmdswp);
 	set_pmd_at(mm, address, pvmw->pmd, pmdswp);
 
 	/* Migration entry installed: cleanup rmap, folio. */
@@ -5056,8 +5011,8 @@ void remove_migration_pmd(struct page_vma_mapped_walk *pvmw, struct page *new)
 		pmde = pmd_mksoft_dirty(pmde);
 	if (softleaf_is_migration_write(entry))
 		pmde = pmd_mkwrite(pmde, vma);
-	if (pmd_swp_uffd(*pvmw->pmd))
-		pmde = pmd_mkuffd(pmde);
+	if (pmd_swp_uffd_wp(*pvmw->pmd))
+		pmde = pmd_mkuffd_wp(pmde);
 	if (!softleaf_is_migration_young(entry))
 		pmde = pmd_mkold(pmde);
 	/* NOTE: this may contain setting soft-dirty on some archs */
@@ -5077,8 +5032,8 @@ void remove_migration_pmd(struct page_vma_mapped_walk *pvmw, struct page *new)
 
 		if (pmd_swp_soft_dirty(*pvmw->pmd))
 			pmde = pmd_swp_mksoft_dirty(pmde);
-		if (pmd_swp_uffd(*pvmw->pmd))
-			pmde = pmd_swp_mkuffd(pmde);
+		if (pmd_swp_uffd_wp(*pvmw->pmd))
+			pmde = pmd_swp_mkuffd_wp(pmde);
 	}
 
 	if (folio_test_anon(folio)) {

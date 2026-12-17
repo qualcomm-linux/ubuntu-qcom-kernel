@@ -19,9 +19,7 @@
 MODULE_DESCRIPTION("Direct Internal Buffer Sharing class");
 MODULE_LICENSE("GPL");
 
-static const struct class dibs_class = {
-	.name		= "dibs",
-};
+static struct class *dibs_class;
 
 /* use an array rather a list for fast mapping: */
 static struct dibs_client *clients[MAX_DIBS_CLIENTS];
@@ -141,7 +139,7 @@ struct dibs_dev *dibs_dev_alloc(void)
 		return dibs;
 	spin_lock_init(&dibs->lock);
 	dibs->dev.release = dibs_dev_release;
-	dibs->dev.class = &dibs_class;
+	dibs->dev.class = dibs_class;
 	device_initialize(&dibs->dev);
 
 	return dibs;
@@ -249,27 +247,21 @@ static int __init dibs_init(void)
 {
 	int rc;
 
-	rc = class_register(&dibs_class);
-	if (rc)
-		goto err;
+	dibs_class = class_create("dibs");
+	if (IS_ERR(dibs_class))
+		return PTR_ERR(dibs_class);
 
 	rc = dibs_loopback_init();
 	if (rc)
-		goto err_unregister;
+		pr_err("%s fails with %d\n", __func__, rc);
 
-	return rc;
-
-err_unregister:
-	class_unregister(&dibs_class);
-err:
-	pr_err("%s fails with %d\n", __func__, rc);
 	return rc;
 }
 
 static void __exit dibs_exit(void)
 {
 	dibs_loopback_exit();
-	class_unregister(&dibs_class);
+	class_destroy(dibs_class);
 }
 
 subsys_initcall(dibs_init);

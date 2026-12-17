@@ -48,9 +48,6 @@
 #define TIME_WINDOW1_MASK       (0x7FULL<<17)
 #define TIME_WINDOW2_MASK       (0x7FULL<<49)
 
-/* Width of the RAPL energy counters, see the *_ENERGY_STATUS_MASK defines */
-#define RAPL_CNTR_WIDTH			32
-
 #define POWER_UNIT_OFFSET	0
 #define POWER_UNIT_MASK		0x0F
 
@@ -1683,7 +1680,6 @@ static u64 rapl_event_update(struct perf_event *event)
 	struct rapl_package_pmu_data *data = event_to_pmu_data(event);
 	u64 prev_raw_count, new_raw_count;
 	s64 delta, sdelta;
-	int shift = 64 - RAPL_CNTR_WIDTH;
 
 	/*
 	 * Follow the generic code to drain hwc->prev_count.
@@ -1700,13 +1696,8 @@ static u64 rapl_event_update(struct perf_event *event)
 	 * Now we have the new raw value and have updated the prev
 	 * timestamp already. We can now calculate the elapsed delta
 	 * (event-)time and add that to the generic event.
-	 *
-	 * Careful, the counter is narrower than u64 and is not
-	 * sign-extended above its physical width.  Shift both values up
-	 * so that the subtraction wraps, then shift the result back down.
 	 */
-	delta = (new_raw_count << shift) - (prev_raw_count << shift);
-	delta >>= shift;
+	delta = new_raw_count - prev_raw_count;
 
 	/*
 	 * Scale delta to smallest unit (2^-32)
@@ -2115,9 +2106,7 @@ void rapl_package_remove_pmu_locked(struct rapl_package *rp)
 			return;
 	}
 
-	if (rapl_pmu.registered)
-		perf_pmu_unregister(&rapl_pmu.pmu);
-
+	perf_pmu_unregister(&rapl_pmu.pmu);
 	memset(&rapl_pmu, 0, sizeof(struct rapl_pmu));
 }
 EXPORT_SYMBOL_GPL(rapl_package_remove_pmu_locked);
@@ -2235,8 +2224,7 @@ struct rapl_package *rapl_add_package_cpuslocked(int id, struct rapl_if_priv *pr
 			 topology_physical_package_id(id) : topology_logical_die_id(id);
 		if ((int)(rp->id) < 0) {
 			pr_err("topology_logical_(package/die)_id() returned a negative value");
-			ret = -EINVAL;
-			goto err_free_package;
+			return ERR_PTR(-EINVAL);
 		}
 		rp->lead_cpu = id;
 		if (!rapl_msrs_are_pkg_scope() && topology_max_dies_per_package() > 1)

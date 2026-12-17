@@ -257,28 +257,28 @@ restart:
 				softleaf_t entry;
 
 				if (!(pvmw->flags & PVMW_MIGRATION))
-					goto next_pmd;
+					return not_found(pvmw);
 				entry = softleaf_from_pmd(pmde);
 				if (!check_pmd(softleaf_to_pfn(entry), pvmw))
-					goto next_pmd;
+					return not_found(pvmw);
 				return true;
 			} else if (pmd_is_device_private_entry(pmde)) {
 				softleaf_t entry;
 
 				if (pvmw->flags & PVMW_MIGRATION)
-					goto next_pmd;
+					return not_found(pvmw);
 				entry = softleaf_from_pmd(pmde);
 				if (!check_pmd(softleaf_to_pfn(entry), pvmw))
-					goto next_pmd;
+					return not_found(pvmw);
 				return true;
 			} else if (!pmd_present(pmde)) {
-				goto next_pmd;
+				return not_found(pvmw);
 			}
 			if (likely(pmd_trans_huge(pmde))) {
 				if (pvmw->flags & PVMW_MIGRATION)
-					goto next_pmd;
+					return not_found(pvmw);
 				if (!check_pmd(pmd_pfn(pmde), pvmw))
-					goto next_pmd;
+					return not_found(pvmw);
 				return true;
 			}
 			/* THP/device-private pmd was split under us: handle on pte level */
@@ -288,10 +288,13 @@ restart:
 			if ((pvmw->flags & PVMW_SYNC) &&
 			    thp_vma_suitable_order(vma, pvmw->address,
 						   PMD_ORDER) &&
-			    (pvmw->nr_pages >= HPAGE_PMD_NR))
-				sync_with_folio_pmd_zap(mm, pvmw->pmd);
+			    (pvmw->nr_pages >= HPAGE_PMD_NR)) {
+				spinlock_t *ptl = pmd_lock(mm, pvmw->pmd);
 
-			goto next_pmd;
+				spin_unlock(ptl);
+			}
+			step_forward(pvmw, PMD_SIZE);
+			continue;
 		}
 		if (!map_pte(pvmw, &pmde, &ptl)) {
 			if (!pvmw->pte)
@@ -330,17 +333,6 @@ next_pte:
 			pvmw->ptl = ptl;
 		}
 		goto this_pte;
-next_pmd:
-		/*
-		 * A large folio can be PTE-mapped across PMDs, so a
-		 * nonmatching PMD does not end the walk.
-		 */
-		if (pvmw->ptl) {
-			spin_unlock(pvmw->ptl);
-			pvmw->ptl = NULL;
-		}
-		pvmw->pmd = NULL;
-		step_forward(pvmw, PMD_SIZE);
 	} while (pvmw->address < end);
 
 	return false;

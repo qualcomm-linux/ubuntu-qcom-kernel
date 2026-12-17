@@ -259,7 +259,6 @@ xchk_dirtree_create_path(
 	dl->nr_paths++;
 	return 0;
 out_path:
-	xino_bitmap_destroy(&path->seen_inodes);
 	kfree(path);
 	return error;
 }
@@ -369,38 +368,12 @@ xchk_dirpath_step_up(
 	struct xfs_inode	*dp;
 	xfs_ino_t		parent_ino = be64_to_cpu(dl->pptr_rec.p_ino);
 	unsigned int		lock_mode;
-	int			error = 0;
-
-	if (xchk_should_terminate(sc, &error))
-		return error;
+	int			error;
 
 	/* Grab and lock the parent directory. */
 	error = xchk_iget(sc, parent_ino, &dp);
-	switch (error) {
-	case -EINVAL:
-	case -ENOENT:
-		mutex_lock(&dl->lock);
-
-		if (dl->stale) {
-			/* live update detected a change in this path */
-			error = -ESTALE;
-		} else {
-			/* inode doesn't exist, path invalid */
-			error = -EFSCORRUPTED;
-
-			trace_xchk_dirpath_badino(dl->sc, path->path_nr,
-					path->nr_steps, &dl->xname,
-					&dl->pptr_rec);
-		}
-
-		mutex_unlock(&dl->lock);
+	if (error)
 		return error;
-	case 0:
-		/* keep going */
-		break;
-	default:
-		return error;
-	}
 
 	lock_mode = xfs_ilock_attr_map_shared(dp);
 	mutex_lock(&dl->lock);
@@ -860,8 +833,7 @@ xchk_dirtree_find_paths_to_root(
 				 * A parent pointer of @sc->ip is bad, don't
 				 * bother continuing.
 				 */
-				xchk_set_incomplete(sc);
-				return error;
+				break;
 			}
 			if (error == -ESTALE) {
 				/* This had better be an invalidation. */
@@ -982,8 +954,7 @@ xchk_dirtree(
 		 * parent pointers are corrupt; this scan cannot be completed
 		 * without full information.
 		 */
-		xchk_set_incomplete(sc);
-		xchk_ip_xref_set_corrupt(sc, sc->ip);
+		xchk_ino_xref_set_corrupt(sc, sc->ip->i_ino);
 		error = 0;
 		goto out_scanlock;
 	}
@@ -1013,7 +984,7 @@ xchk_dirtree(
 		if (oc.bad || oc.good + oc.suspect != 1)
 			xchk_ip_set_corrupt(sc, sc->ip);
 		if (oc.suspect)
-			xchk_ip_xref_set_corrupt(sc, sc->ip);
+			xchk_ino_xref_set_corrupt(sc, sc->ip->i_ino);
 	}
 
 out_scanlock:

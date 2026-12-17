@@ -111,8 +111,8 @@ validate_chandef_by_ht_vht_oper(struct ieee80211_sub_if_data *sdata,
 
 	switch (chan_width) {
 	case NL80211_CHAN_WIDTH_320:
-		chandef->chan = NULL;
-		return;
+		WARN_ON(1);
+		break;
 	case NL80211_CHAN_WIDTH_160:
 		vht_oper.chan_width = IEEE80211_VHT_CHANWIDTH_80MHZ;
 		vht_oper.center_freq_seg1_idx = vht_oper.center_freq_seg0_idx;
@@ -152,12 +152,7 @@ validate_chandef_by_6ghz_he_eht_oper(struct ieee80211_sub_if_data *sdata,
 	struct ieee80211_he_6ghz_oper *_6ghz_oper =
 				(struct ieee80211_he_6ghz_oper *)he->optional;
 	DEFINE_RAW_FLEX(struct ieee80211_eht_operation, eht, optional,
-			sizeof(struct ieee80211_eht_operation_info) +
-			/*
-			 * Additional space for the optional
-			 * Disabled Subchannel Bitmap
-			 */
-			sizeof(u16));
+			sizeof(struct ieee80211_eht_operation_info));
 	struct ieee80211_eht_operation_info *_oper_info =
 			(struct ieee80211_eht_operation_info *)eht->optional;
 	const struct ieee80211_eht_operation *eht_oper;
@@ -212,13 +207,6 @@ validate_chandef_by_6ghz_he_eht_oper(struct ieee80211_sub_if_data *sdata,
 		eht_oper = NULL;
 	} else {
 		eht->params = IEEE80211_EHT_OPER_INFO_PRESENT;
-
-		if (chandef->punctured) {
-			eht->params |=
-				IEEE80211_EHT_OPER_DISABLED_SUBCHANNEL_BITMAP_PRESENT;
-			put_unaligned_le16(chandef->punctured, _oper_info->optional);
-		}
-
 		_oper_info->control = _6ghz_oper->control;
 		_oper_info->ccfs0 = _6ghz_oper->ccfs0;
 		_oper_info->ccfs1 = _6ghz_oper->ccfs1;
@@ -239,7 +227,7 @@ int ieee80211_parse_ch_switch_ie(struct ieee80211_sub_if_data *sdata,
 {
 	enum nl80211_band new_band = current_band;
 	int new_freq;
-	int new_chan_no = -1, new_op_class = -1;
+	u8 new_chan_no = 0, new_op_class = 0;
 	struct ieee80211_channel *new_chan;
 	struct cfg80211_chan_def new_chandef = {};
 	const struct ieee80211_sec_chan_offs_ie *sec_chan_offs;
@@ -268,7 +256,7 @@ int ieee80211_parse_ch_switch_ie(struct ieee80211_sub_if_data *sdata,
 		new_op_class = ext_chansw_elem->new_operating_class;
 
 		if (!ieee80211_operating_class_to_band(new_op_class, &new_band)) {
-			new_op_class = -1;
+			new_op_class = 0;
 			if (!unprot_action)
 				sdata_info(sdata,
 					   "cannot understand ECSA IE operating class, %d, ignoring\n",
@@ -280,14 +268,14 @@ int ieee80211_parse_ch_switch_ie(struct ieee80211_sub_if_data *sdata,
 		}
 	}
 
-	if (new_op_class < 0 && elems->ch_switch_ie) {
+	if (!new_op_class && elems->ch_switch_ie) {
 		new_chan_no = elems->ch_switch_ie->new_ch_num;
 		csa_ie->count = elems->ch_switch_ie->count;
 		csa_ie->mode = elems->ch_switch_ie->mode;
 	}
 
 	/* nothing here we understand */
-	if (new_chan_no < 0)
+	if (!new_chan_no)
 		return 1;
 
 	/* Mesh Channel Switch Parameters Element */
@@ -371,8 +359,7 @@ int ieee80211_parse_ch_switch_ie(struct ieee80211_sub_if_data *sdata,
 				get_unaligned_le16(bwi->info.optional);
 	} else if (!wide_bw_chansw_ie || !wbcs_elem_to_chandef(wide_bw_chansw_ie,
 							       &new_chandef)) {
-		if (new_op_class < 0 ||
-		    !ieee80211_operating_class_to_chandef(new_op_class, new_chan,
+		if (!ieee80211_operating_class_to_chandef(new_op_class, new_chan,
 							  &new_chandef))
 			new_chandef = csa_ie->chanreq.oper;
 	}

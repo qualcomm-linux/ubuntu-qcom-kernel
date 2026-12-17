@@ -43,7 +43,6 @@
 #include <linux/rcupdate.h>
 #include <linux/delay.h>
 #include <linux/power_supply.h>
-#include <linux/unaligned.h>
 #include "hid-ids.h"
 
 MODULE_DESCRIPTION("HID driver for Valve Steam Controller");
@@ -69,14 +68,13 @@ static LIST_HEAD(steam_devices);
 /* Joystick runs are about 5 mm and 32768 units */
 #define STEAM_DECK_JOYSTICK_RESOLUTION 6553
 /* Accelerometer has 16 bit resolution and a range of +/- 2g */
-#define STEAM_ACCEL_RES_PER_G 16384
-#define STEAM_ACCEL_RANGE 32768
-#define STEAM_ACCEL_FUZZ 128
+#define STEAM_DECK_ACCEL_RES_PER_G 16384
+#define STEAM_DECK_ACCEL_RANGE 32768
 #define STEAM_DECK_ACCEL_FUZZ 32
 /* Gyroscope has 16 bit resolution and a range of +/- 2000 dps */
-#define STEAM_GYRO_RES_PER_DPS 16
-#define STEAM_GYRO_RANGE 32768
-#define STEAM_GYRO_FUZZ 0
+#define STEAM_DECK_GYRO_RES_PER_DPS 16
+#define STEAM_DECK_GYRO_RANGE 32768
+#define STEAM_DECK_GYRO_FUZZ 1
 
 #define STEAM_PAD_FUZZ 256
 
@@ -151,7 +149,7 @@ enum {
 	SETTING_USB_DEBUG_MODE,
 	SETTING_LEFT_TRACKPAD_MODE,
 	SETTING_RIGHT_TRACKPAD_MODE,
-	SETTING_LIZARD_MODE,
+	SETTING_MOUSE_POINTER_ENABLED,
 
 	/* 10 */
 	SETTING_DPAD_DEADZONE,
@@ -245,39 +243,14 @@ enum {
 /* Input report identifiers */
 enum
 {
-	ID_CONTROLLER_STATE		= 1,
-	ID_CONTROLLER_DEBUG		= 2,
-	ID_CONTROLLER_WIRELESS		= 3,
-	ID_CONTROLLER_STATUS		= 4,
-	ID_CONTROLLER_DEBUG2		= 5,
-	ID_CONTROLLER_SECONDARY_STATE	= 6,
-	ID_CONTROLLER_BLE_STATE		= 7,
-	ID_CONTROLLER_DECK_STATE	= 9,
-};
-
-/* Read-only attributes */
-enum {
-	ATTRIB_UNIQUE_ID, // deprecated
-	ATTRIB_PRODUCT_ID,
-	ATTRIB_PRODUCT_REVISON, // deprecated
-	ATTRIB_CAPABILITIES = ATTRIB_PRODUCT_REVISON, // intentional aliasing
-	ATTRIB_FIRMWARE_VERSION, // deprecated
-	ATTRIB_FIRMWARE_BUILD_TIME,
-	ATTRIB_RADIO_FIRMWARE_BUILD_TIME,
-	ATTRIB_RADIO_DEVICE_ID0,
-	ATTRIB_RADIO_DEVICE_ID1,
-	ATTRIB_DONGLE_FIRMWARE_BUILD_TIME,
-	ATTRIB_HW_ID, // AKA BOARD_REVISION,
-	ATTRIB_BOOTLOADER_BUILD_TIME,
-	ATTRIB_CONNECTION_INTERVAL_IN_US,
-	ATTRIB_SECONDARY_FIRMWARE_BUILD_TIME,
-	ATTRIB_SECONDARY_BOOTLOADER_BUILD_TIME,
-	ATTRIB_SECONDARY_HW_ID, // AKA BOARD_REVISION,
-	ATTRIB_STREAMING,
-	ATTRIB_TRACKPAD_ID,
-	ATTRIB_SECONDARY_TRACKPAD_ID,
-
-	ATTRIB_COUNT
+	ID_CONTROLLER_STATE = 1,
+	ID_CONTROLLER_DEBUG = 2,
+	ID_CONTROLLER_WIRELESS = 3,
+	ID_CONTROLLER_STATUS = 4,
+	ID_CONTROLLER_DEBUG2 = 5,
+	ID_CONTROLLER_SECONDARY_STATE = 6,
+	ID_CONTROLLER_BLE_STATE = 7,
+	ID_CONTROLLER_DECK_STATE = 9
 };
 
 /* String attribute identifiers */
@@ -286,14 +259,14 @@ enum {
 	ATTRIB_STR_UNIT_SERIAL,
 };
 
-/* Values for IMU_MODE (bitmask) */
+/* Values for GYRO_MODE (bitmask) */
 enum {
-	SETTING_IMU_MODE_OFF			= 0,
-	SETTING_IMU_MODE_STEERING		= BIT(0),
-	SETTING_IMU_MODE_TILT			= BIT(1),
-	SETTING_IMU_MODE_SEND_ORIENTATION	= BIT(2),
-	SETTING_IMU_MODE_SEND_RAW_ACCEL		= BIT(3),
-	SETTING_IMU_MODE_SEND_RAW_GYRO		= BIT(4),
+	SETTING_GYRO_MODE_OFF			= 0,
+	SETTING_GYRO_MODE_STEERING		= BIT(0),
+	SETTING_GYRO_MODE_TILT			= BIT(1),
+	SETTING_GYRO_MODE_SEND_ORIENTATION	= BIT(2),
+	SETTING_GYRO_MODE_SEND_RAW_ACCEL	= BIT(3),
+	SETTING_GYRO_MODE_SEND_RAW_GYRO		= BIT(4),
 };
 
 /* Trackpad modes */
@@ -309,11 +282,6 @@ enum {
 	TRACKPAD_GESTURE_KEYBOARD,
 };
 
-struct steam_controller_attribute {
-	unsigned char tag;
-	__le32 value;
-} __packed;
-
 /* Pad identifiers for the deck */
 #define STEAM_PAD_LEFT 0
 #define STEAM_PAD_RIGHT 1
@@ -327,14 +295,12 @@ struct steam_device {
 	spinlock_t lock;
 	struct hid_device *hdev, *client_hdev;
 	struct mutex report_mutex;
-	struct mutex registration_mutex;
 	unsigned long client_opened;
 	struct input_dev __rcu *input;
 	struct input_dev __rcu *sensors;
 	unsigned long quirks;
 	struct work_struct work_connect;
 	bool connected;
-	bool registered;
 	char serial_no[STEAM_SERIAL_LEN + 1];
 	struct power_supply_desc battery_desc;
 	struct power_supply __rcu *battery;
@@ -347,7 +313,7 @@ struct steam_device {
 	u16 rumble_left;
 	u16 rumble_right;
 	unsigned int sensor_timestamp_us;
-	unsigned int sensor_update_rate_us;
+	struct work_struct unregister_work;
 };
 
 static int steam_recv_report(struct steam_device *steam,
@@ -356,13 +322,6 @@ static int steam_recv_report(struct steam_device *steam,
 	struct hid_report *r;
 	u8 *buf;
 	int ret;
-
-	/*
-	 * All reports start with a two byte header.
-	 * We must read at least two bytes to get a sensible output.
-	 */
-	if (size < 2)
-		return -EINVAL;
 
 	r = steam->hdev->report_enum[HID_FEATURE_REPORT].report_id_hash[0];
 	if (!r) {
@@ -386,31 +345,10 @@ static int steam_recv_report(struct steam_device *steam,
 	ret = hid_hw_raw_request(steam->hdev, 0x00,
 			buf, hid_report_len(r) + 1,
 			HID_FEATURE_REPORT, HID_REQ_GET_REPORT);
-	if (ret > 0) {
-		/* Remove the report ID from the return buffer */
-		ret--;
-		size = min(size, ret);
-		memcpy(data, buf + 1, size);
-	}
+	if (ret > 0)
+		memcpy(data, buf + 1, min(size, ret - 1));
 	kfree(buf);
-
-	if (ret < 0)
-		hid_err(steam->hdev, "%s: error %d\n", __func__, ret);
-	else
-		hid_dbg(steam->hdev, "Received report %*ph\n", size, data);
-	if (ret < 0)
-		return ret;
-
-	if (ret < 2) {
-		hid_err(steam->hdev, "%s: reply too short\n", __func__);
-		return -EPROTO;
-	}
-	if (ret < data[1] + 2) {
-		hid_err(steam->hdev, "%s: expected %u bytes, read %i\n",
-				__func__, data[1] + 2, ret);
-		return -EPROTO;
-	}
-	return size;
+	return ret;
 }
 
 static int steam_send_report(struct steam_device *steam,
@@ -436,8 +374,6 @@ static int steam_send_report(struct steam_device *steam,
 
 	/* The report ID is always 0 */
 	memcpy(buf + 1, cmd, size);
-
-	hid_dbg(steam->hdev, "Sending report %*ph\n", size, cmd);
 
 	/*
 	 * Sometimes the wireless controller fails with EPIPE
@@ -511,55 +447,23 @@ static int steam_get_serial(struct steam_device *steam)
 	u8 cmd[] = {ID_GET_STRING_ATTRIBUTE, sizeof(steam->serial_no), ATTRIB_STR_UNIT_SERIAL};
 	u8 reply[3 + STEAM_SERIAL_LEN + 1];
 
+	mutex_lock(&steam->report_mutex);
 	ret = steam_send_report(steam, cmd, sizeof(cmd));
 	if (ret < 0)
-		return ret;
+		goto out;
 	ret = steam_recv_report(steam, reply, sizeof(reply));
 	if (ret < 0)
-		return ret;
+		goto out;
 	if (reply[0] != ID_GET_STRING_ATTRIBUTE || reply[1] < 1 ||
 	    reply[1] > sizeof(steam->serial_no) || reply[2] != ATTRIB_STR_UNIT_SERIAL) {
-		hid_err(steam->hdev, "%s: invalid reply (%*ph)\n", __func__,
-				(int)sizeof(reply), reply);
-		return -EIO;
+		ret = -EIO;
+		goto out;
 	}
 	reply[3 + STEAM_SERIAL_LEN] = 0;
 	strscpy(steam->serial_no, reply + 3, reply[1]);
+out:
+	mutex_unlock(&steam->report_mutex);
 	return ret;
-}
-
-static int steam_get_attributes(struct steam_device *steam)
-{
-	int ret = 0;
-	u8 cmd[] = {ID_GET_ATTRIBUTES_VALUES, 0};
-	u8 reply[64] = {};
-	u8 size;
-	int i;
-	struct steam_controller_attribute *attr;
-
-	ret = steam_send_report(steam, cmd, sizeof(cmd));
-	if (ret < 0)
-		return ret;
-	ret = steam_recv_report(steam, reply, sizeof(reply));
-	if (ret < 0)
-		return ret;
-	if (reply[0] != ID_GET_ATTRIBUTES_VALUES || reply[1] < 2) {
-		hid_err(steam->hdev, "%s: invalid reply (%*ph)\n", __func__,
-				(int)sizeof(reply), reply);
-		return -EIO;
-	}
-
-	size = min(reply[1], sizeof(reply) - 2);
-	for (i = 0; i + sizeof(*attr) <= size; i += sizeof(*attr)) {
-		attr = (struct steam_controller_attribute *)&reply[i + 2];
-		if (attr->tag == ATTRIB_CONNECTION_INTERVAL_IN_US) {
-			steam->sensor_update_rate_us = get_unaligned_le32(&attr->value);
-			hid_dbg(steam->hdev, "Sensor update rate: %uus\n",
-				steam->sensor_update_rate_us);
-		}
-	}
-
-	return 0;
 }
 
 /*
@@ -569,8 +473,11 @@ static int steam_get_attributes(struct steam_device *steam)
  */
 static inline int steam_request_conn_status(struct steam_device *steam)
 {
-	guard(mutex)(&steam->report_mutex);
-	return steam_send_report_byte(steam, ID_DONGLE_GET_WIRELESS_STATE);
+	int ret;
+	mutex_lock(&steam->report_mutex);
+	ret = steam_send_report_byte(steam, ID_DONGLE_GET_WIRELESS_STATE);
+	mutex_unlock(&steam->report_mutex);
+	return ret;
 }
 
 /*
@@ -598,7 +505,9 @@ static inline int steam_haptic_pulse(struct steam_device *steam, u8 pad,
 	report[8] = count >> 8;
 	report[9] = gain;
 
+	mutex_lock(&steam->report_mutex);
 	ret = steam_send_report(steam, report, sizeof(report));
+	mutex_unlock(&steam->report_mutex);
 	return ret;
 }
 
@@ -618,7 +527,9 @@ static inline int steam_haptic_rumble(struct steam_device *steam,
 	report[9] = left_gain;
 	report[10] = right_gain;
 
+	mutex_lock(&steam->report_mutex);
 	ret = steam_send_report(steam, report, sizeof(report));
+	mutex_unlock(&steam->report_mutex);
 	return ret;
 }
 
@@ -626,11 +537,8 @@ static void steam_haptic_rumble_cb(struct work_struct *work)
 {
 	struct steam_device *steam = container_of(work, struct steam_device,
 							rumble_work);
-
-	mutex_lock(&steam->report_mutex);
 	steam_haptic_rumble(steam, 0, steam->rumble_left,
 		steam->rumble_right, 2, 0);
-	mutex_unlock(&steam->report_mutex);
 }
 
 #ifdef CONFIG_STEAM_FF
@@ -651,6 +559,7 @@ static void steam_set_lizard_mode(struct steam_device *steam, bool enable)
 	if (steam->gamepad_mode)
 		enable = false;
 
+	mutex_lock(&steam->report_mutex);
 	if (enable) {
 		/* enable esc, enter, cursors */
 		steam_send_report_byte(steam, ID_SET_DEFAULT_DIGITAL_MAPPINGS);
@@ -675,13 +584,14 @@ static void steam_set_lizard_mode(struct steam_device *steam, bool enable)
 				0);
 		}
 	}
+	mutex_unlock(&steam->report_mutex);
 }
 
 static int steam_input_open(struct input_dev *dev)
 {
 	struct steam_device *steam = input_get_drvdata(dev);
 	unsigned long flags;
-	bool client_opened;
+	bool set_lizard_mode;
 
 	/*
 	 * Disabling lizard mode automatically is only done on the Steam
@@ -690,10 +600,9 @@ static int steam_input_open(struct input_dev *dev)
 	 */
 	if (!(steam->quirks & STEAM_QUIRK_DECK)) {
 		spin_lock_irqsave(&steam->lock, flags);
-		client_opened = steam->client_opened;
+		set_lizard_mode = !steam->client_opened && lizard_mode;
 		spin_unlock_irqrestore(&steam->lock, flags);
-		guard(mutex)(&steam->report_mutex);
-		if (!client_opened && lizard_mode)
+		if (set_lizard_mode)
 			steam_set_lizard_mode(steam, false);
 	}
 
@@ -704,46 +613,15 @@ static void steam_input_close(struct input_dev *dev)
 {
 	struct steam_device *steam = input_get_drvdata(dev);
 	unsigned long flags;
-	bool client_opened;
+	bool set_lizard_mode;
 
 	if (!(steam->quirks & STEAM_QUIRK_DECK)) {
 		spin_lock_irqsave(&steam->lock, flags);
-		client_opened = steam->client_opened;
+		set_lizard_mode = !steam->client_opened && lizard_mode;
 		spin_unlock_irqrestore(&steam->lock, flags);
-		guard(mutex)(&steam->report_mutex);
-		if (!client_opened && lizard_mode)
+		if (set_lizard_mode)
 			steam_set_lizard_mode(steam, true);
 	}
-}
-
-static int steam_sensor_open(struct input_dev *dev)
-{
-	struct steam_device *steam = input_get_drvdata(dev);
-
-	scoped_guard(spinlock_irqsave, &steam->lock) {
-		if (steam->client_opened)
-			return 0;
-	}
-
-	guard(mutex)(&steam->report_mutex);
-	steam_write_settings(steam, SETTING_IMU_MODE,
-			SETTING_IMU_MODE_SEND_RAW_ACCEL | SETTING_IMU_MODE_SEND_RAW_GYRO,
-			0);
-
-	return 0;
-}
-
-static void steam_sensor_close(struct input_dev *dev)
-{
-	struct steam_device *steam = input_get_drvdata(dev);
-
-	scoped_guard(spinlock_irqsave, &steam->lock) {
-		if (steam->client_opened)
-			return;
-	}
-
-	guard(mutex)(&steam->report_mutex);
-	steam_write_settings(steam, SETTING_IMU_MODE, 0, 0);
 }
 
 static enum power_supply_property steam_battery_props[] = {
@@ -815,7 +693,6 @@ static int steam_battery_register(struct steam_device *steam)
 			&steam->battery_desc, &battery_cfg);
 	if (IS_ERR(battery)) {
 		ret = PTR_ERR(battery);
-		devm_kfree(&steam->hdev->dev, steam->battery_desc.name);
 		hid_err(steam->hdev,
 				"%s:power_supply_register failed with error %d\n",
 				__func__, ret);
@@ -960,6 +837,9 @@ static int steam_sensors_register(struct steam_device *steam)
 	struct input_dev *sensors;
 	int ret;
 
+	if (!(steam->quirks & STEAM_QUIRK_DECK))
+		return 0;
+
 	rcu_read_lock();
 	sensors = rcu_dereference(steam->sensors);
 	rcu_read_unlock();
@@ -974,14 +854,8 @@ static int steam_sensors_register(struct steam_device *steam)
 
 	input_set_drvdata(sensors, steam);
 	sensors->dev.parent = &hdev->dev;
-	if (!(steam->quirks & STEAM_QUIRK_DECK)) {
-		sensors->open = steam_sensor_open;
-		sensors->close = steam_sensor_close;
-	}
 
-	sensors->name = steam->quirks & STEAM_QUIRK_DECK ?
-		"Steam Deck Motion Sensors" :
-		"Steam Controller Motion Sensors";
+	sensors->name = "Steam Deck Motion Sensors";
 	sensors->phys = hdev->phys;
 	sensors->uniq = steam->serial_no;
 	sensors->id.bustype = hdev->bus;
@@ -993,34 +867,25 @@ static int steam_sensors_register(struct steam_device *steam)
 	__set_bit(EV_MSC, sensors->evbit);
 	__set_bit(MSC_TIMESTAMP, sensors->mscbit);
 
-	if (steam->quirks & STEAM_QUIRK_DECK) {
-		input_set_abs_params(sensors, ABS_X, -STEAM_ACCEL_RANGE,
-				STEAM_ACCEL_RANGE, STEAM_DECK_ACCEL_FUZZ, 0);
-		input_set_abs_params(sensors, ABS_Y, -STEAM_ACCEL_RANGE,
-				STEAM_ACCEL_RANGE, STEAM_DECK_ACCEL_FUZZ, 0);
-		input_set_abs_params(sensors, ABS_Z, -STEAM_ACCEL_RANGE,
-				STEAM_ACCEL_RANGE, STEAM_DECK_ACCEL_FUZZ, 0);
-	} else {
-		input_set_abs_params(sensors, ABS_X, -STEAM_ACCEL_RANGE,
-				STEAM_ACCEL_RANGE, STEAM_ACCEL_FUZZ, 0);
-		input_set_abs_params(sensors, ABS_Y, -STEAM_ACCEL_RANGE,
-				STEAM_ACCEL_RANGE, STEAM_ACCEL_FUZZ, 0);
-		input_set_abs_params(sensors, ABS_Z, -STEAM_ACCEL_RANGE,
-				STEAM_ACCEL_RANGE, STEAM_ACCEL_FUZZ, 0);
-	}
-	input_abs_set_res(sensors, ABS_X, STEAM_ACCEL_RES_PER_G);
-	input_abs_set_res(sensors, ABS_Y, STEAM_ACCEL_RES_PER_G);
-	input_abs_set_res(sensors, ABS_Z, STEAM_ACCEL_RES_PER_G);
+	input_set_abs_params(sensors, ABS_X, -STEAM_DECK_ACCEL_RANGE,
+			STEAM_DECK_ACCEL_RANGE, STEAM_DECK_ACCEL_FUZZ, 0);
+	input_set_abs_params(sensors, ABS_Y, -STEAM_DECK_ACCEL_RANGE,
+			STEAM_DECK_ACCEL_RANGE, STEAM_DECK_ACCEL_FUZZ, 0);
+	input_set_abs_params(sensors, ABS_Z, -STEAM_DECK_ACCEL_RANGE,
+			STEAM_DECK_ACCEL_RANGE, STEAM_DECK_ACCEL_FUZZ, 0);
+	input_abs_set_res(sensors, ABS_X, STEAM_DECK_ACCEL_RES_PER_G);
+	input_abs_set_res(sensors, ABS_Y, STEAM_DECK_ACCEL_RES_PER_G);
+	input_abs_set_res(sensors, ABS_Z, STEAM_DECK_ACCEL_RES_PER_G);
 
-	input_set_abs_params(sensors, ABS_RX, -STEAM_GYRO_RANGE,
-			STEAM_GYRO_RANGE, STEAM_GYRO_FUZZ, 0);
-	input_set_abs_params(sensors, ABS_RY, -STEAM_GYRO_RANGE,
-			STEAM_GYRO_RANGE, STEAM_GYRO_FUZZ, 0);
-	input_set_abs_params(sensors, ABS_RZ, -STEAM_GYRO_RANGE,
-			STEAM_GYRO_RANGE, STEAM_GYRO_FUZZ, 0);
-	input_abs_set_res(sensors, ABS_RX, STEAM_GYRO_RES_PER_DPS);
-	input_abs_set_res(sensors, ABS_RY, STEAM_GYRO_RES_PER_DPS);
-	input_abs_set_res(sensors, ABS_RZ, STEAM_GYRO_RES_PER_DPS);
+	input_set_abs_params(sensors, ABS_RX, -STEAM_DECK_GYRO_RANGE,
+			STEAM_DECK_GYRO_RANGE, STEAM_DECK_GYRO_FUZZ, 0);
+	input_set_abs_params(sensors, ABS_RY, -STEAM_DECK_GYRO_RANGE,
+			STEAM_DECK_GYRO_RANGE, STEAM_DECK_GYRO_FUZZ, 0);
+	input_set_abs_params(sensors, ABS_RZ, -STEAM_DECK_GYRO_RANGE,
+			STEAM_DECK_GYRO_RANGE, STEAM_DECK_GYRO_FUZZ, 0);
+	input_abs_set_res(sensors, ABS_RX, STEAM_DECK_GYRO_RES_PER_DPS);
+	input_abs_set_res(sensors, ABS_RY, STEAM_DECK_GYRO_RES_PER_DPS);
+	input_abs_set_res(sensors, ABS_RZ, STEAM_DECK_GYRO_RES_PER_DPS);
 
 	ret = input_register_device(sensors);
 	if (ret)
@@ -1051,6 +916,9 @@ static void steam_sensors_unregister(struct steam_device *steam)
 {
 	struct input_dev *sensors;
 
+	if (!(steam->quirks & STEAM_QUIRK_DECK))
+		return;
+
 	rcu_read_lock();
 	sensors = rcu_dereference(steam->sensors);
 	rcu_read_unlock();
@@ -1075,117 +943,97 @@ static void steam_battery_unregister(struct steam_device *steam)
 	RCU_INIT_POINTER(steam->battery, NULL);
 	synchronize_rcu();
 	power_supply_unregister(battery);
-	devm_kfree(&steam->hdev->dev, steam->battery_desc.name);
 }
 
 static int steam_register(struct steam_device *steam)
 {
 	int ret;
+	unsigned long client_opened;
+	unsigned long flags;
 
-	mutex_lock(&steam->registration_mutex);
 	/*
 	 * This function can be called several times in a row with the
 	 * wireless adaptor, without steam_unregister() between them, because
 	 * another client send a get_connection_status command, for example.
 	 * The battery and serial number are set just once per device.
 	 */
-	if (steam->registered) {
-		mutex_unlock(&steam->registration_mutex);
-		return 0;
+	if (!steam->serial_no[0]) {
+		/*
+		 * Unlikely, but getting the serial could fail, and it is not so
+		 * important, so make up a serial number and go on.
+		 */
+		if (steam_get_serial(steam) < 0)
+			strscpy(steam->serial_no, "XXXXXXXXXX",
+					sizeof(steam->serial_no));
+
+		hid_info(steam->hdev, "Steam Controller '%s' connected",
+				steam->serial_no);
+
+		/* ignore battery errors, we can live without it */
+		if (steam->quirks & STEAM_QUIRK_WIRELESS)
+			steam_battery_register(steam);
+
+		mutex_lock(&steam_devices_lock);
+		if (list_empty(&steam->list))
+			list_add(&steam->list, &steam_devices);
+		mutex_unlock(&steam_devices_lock);
 	}
 
-	mutex_lock(&steam->report_mutex);
-	/*
-	 * Unlikely, but getting the serial could fail, and it is not so
-	 * important, so make up a serial number and go on.
-	 */
-	if (steam_get_serial(steam) < 0 || !steam->serial_no[0])
-		strscpy(steam->serial_no, "XXXXXXXXXX",
-				sizeof(steam->serial_no));
+	spin_lock_irqsave(&steam->lock, flags);
+	client_opened = steam->client_opened;
+	spin_unlock_irqrestore(&steam->lock, flags);
 
-	ret = steam_get_attributes(steam);
-	if (ret < 0)
-		hid_err(steam->hdev,
-			"%s:steam_get_attributes failed with error %d\n",
-			__func__, ret);
-
-	hid_info(steam->hdev, "Steam Controller '%s' connected",
-			steam->serial_no);
-
-	steam_set_lizard_mode(steam, lizard_mode);
-	mutex_unlock(&steam->report_mutex);
-
-	/* ignore battery errors, we can live without it */
-	if (steam->quirks & STEAM_QUIRK_WIRELESS)
-		steam_battery_register(steam);
-
-	ret = steam_input_register(steam);
-	if (ret != 0)
-		goto steam_register_input_fail;
-	ret = steam_sensors_register(steam);
-	if (ret != 0)
-		goto steam_register_sensors_fail;
-
-	steam->registered = true;
-	mutex_unlock(&steam->registration_mutex);
-	mutex_lock(&steam_devices_lock);
-	if (list_empty(&steam->list))
-		list_add(&steam->list, &steam_devices);
-	mutex_unlock(&steam_devices_lock);
+	if (!client_opened) {
+		steam_set_lizard_mode(steam, lizard_mode);
+		ret = steam_input_register(steam);
+		if (ret != 0)
+			goto steam_register_input_fail;
+		ret = steam_sensors_register(steam);
+		if (ret != 0)
+			goto steam_register_sensors_fail;
+	}
 	return 0;
 
 steam_register_sensors_fail:
 	steam_input_unregister(steam);
 steam_register_input_fail:
-	steam_battery_unregister(steam);
-	mutex_unlock(&steam->registration_mutex);
-	cancel_work_sync(&steam->rumble_work);
-	cancel_delayed_work_sync(&steam->mode_switch);
 	return ret;
 }
 
 static void steam_unregister(struct steam_device *steam)
 {
-	if (!steam->registered)
-		return;
-
-	hid_info(steam->hdev, "Steam Controller '%s' disconnected",
-			steam->serial_no);
-	mutex_lock(&steam->registration_mutex);
-	steam->registered = false;
 	steam_battery_unregister(steam);
 	steam_sensors_unregister(steam);
 	steam_input_unregister(steam);
-	mutex_unlock(&steam->registration_mutex);
-	cancel_work_sync(&steam->rumble_work);
-	cancel_delayed_work_sync(&steam->mode_switch);
-	mutex_lock(&steam_devices_lock);
-	list_del_init(&steam->list);
-	mutex_unlock(&steam_devices_lock);
-	steam->serial_no[0] = 0;
+	if (steam->serial_no[0]) {
+		hid_info(steam->hdev, "Steam Controller '%s' disconnected",
+				steam->serial_no);
+		mutex_lock(&steam_devices_lock);
+		list_del_init(&steam->list);
+		mutex_unlock(&steam_devices_lock);
+		steam->serial_no[0] = 0;
+	}
 }
 
 static void steam_work_connect_cb(struct work_struct *work)
 {
 	struct steam_device *steam = container_of(work, struct steam_device,
 							work_connect);
-
 	unsigned long flags;
 	bool connected;
-	bool opened;
 	int ret;
 
 	spin_lock_irqsave(&steam->lock, flags);
-	opened = steam->client_opened;
 	connected = steam->connected;
 	spin_unlock_irqrestore(&steam->lock, flags);
 
-	if (connected && !opened) {
+	if (connected) {
 		ret = steam_register(steam);
-		if (ret)
+		if (ret) {
 			hid_err(steam->hdev,
 				"%s:steam_register failed with error %d\n",
 				__func__, ret);
+		}
 	} else {
 		steam_unregister(steam);
 	}
@@ -1197,29 +1045,50 @@ static void steam_mode_switch_cb(struct work_struct *work)
 							struct steam_device, mode_switch);
 	unsigned long flags;
 	bool client_opened;
-	bool gamepad_mode;
-
 	if (!lizard_mode)
 		return;
 
-	spin_lock_irqsave(&steam->lock, flags);
 	steam->gamepad_mode = !steam->gamepad_mode;
-	gamepad_mode = steam->gamepad_mode;
-	client_opened = steam->client_opened;
-	spin_unlock_irqrestore(&steam->lock, flags);
-
-	guard(mutex)(&steam->report_mutex);
-	hid_dbg(steam->hdev, "%s: switching gamepad mode to %i\n", __func__, gamepad_mode);
-	if (gamepad_mode)
+	if (steam->gamepad_mode)
 		steam_set_lizard_mode(steam, false);
-	else if (!client_opened)
-		steam_set_lizard_mode(steam, lizard_mode);
+	else {
+		spin_lock_irqsave(&steam->lock, flags);
+		client_opened = steam->client_opened;
+		spin_unlock_irqrestore(&steam->lock, flags);
+		if (!client_opened)
+			steam_set_lizard_mode(steam, lizard_mode);
+	}
 
 	steam_haptic_pulse(steam, STEAM_PAD_RIGHT, 0x190, 0, 1, 0);
-	if (gamepad_mode) {
+	if (steam->gamepad_mode) {
 		steam_haptic_pulse(steam, STEAM_PAD_LEFT, 0x14D, 0x14D, 0x2D, 0);
 	} else {
 		steam_haptic_pulse(steam, STEAM_PAD_LEFT, 0x1F4, 0x1F4, 0x1E, 0);
+	}
+}
+
+static void steam_work_unregister_cb(struct work_struct *work)
+{
+	struct steam_device *steam = container_of(work, struct steam_device,
+							unregister_work);
+	unsigned long flags;
+	bool connected;
+	bool opened;
+
+	spin_lock_irqsave(&steam->lock, flags);
+	opened = steam->client_opened;
+	connected = steam->connected;
+	spin_unlock_irqrestore(&steam->lock, flags);
+
+	if (connected) {
+		if (opened) {
+			steam_sensors_unregister(steam);
+			steam_input_unregister(steam);
+		} else {
+			steam_set_lizard_mode(steam, lizard_mode);
+			steam_input_register(steam);
+			steam_sensors_register(steam);
+		}
 	}
 }
 
@@ -1268,7 +1137,7 @@ static int steam_client_ll_open(struct hid_device *hdev)
 	steam->client_opened++;
 	spin_unlock_irqrestore(&steam->lock, flags);
 
-	schedule_work(&steam->work_connect);
+	schedule_work(&steam->unregister_work);
 
 	return 0;
 }
@@ -1283,7 +1152,7 @@ static void steam_client_ll_close(struct hid_device *hdev)
 	steam->client_opened--;
 	spin_unlock_irqrestore(&steam->lock, flags);
 
-	schedule_work(&steam->work_connect);
+	schedule_work(&steam->unregister_work);
 }
 
 static int steam_client_ll_raw_request(struct hid_device *hdev,
@@ -1369,17 +1238,13 @@ static int steam_probe(struct hid_device *hdev,
 	hid_set_drvdata(hdev, steam);
 	spin_lock_init(&steam->lock);
 	mutex_init(&steam->report_mutex);
-	mutex_init(&steam->registration_mutex);
 	steam->quirks = id->driver_data;
 	INIT_WORK(&steam->work_connect, steam_work_connect_cb);
 	INIT_DELAYED_WORK(&steam->mode_switch, steam_mode_switch_cb);
 	INIT_LIST_HEAD(&steam->list);
 	INIT_WORK(&steam->rumble_work, steam_haptic_rumble_cb);
 	steam->sensor_timestamp_us = 0;
-	if (steam->quirks & STEAM_QUIRK_DECK)
-		steam->sensor_update_rate_us = 4000;
-	else
-		steam->sensor_update_rate_us = 9000;
+	INIT_WORK(&steam->unregister_work, steam_work_unregister_cb);
 
 	/*
 	 * With the real steam controller interface, do not connect hidraw.
@@ -1440,6 +1305,7 @@ err_cancel_work:
 	cancel_work_sync(&steam->work_connect);
 	cancel_delayed_work_sync(&steam->mode_switch);
 	cancel_work_sync(&steam->rumble_work);
+	cancel_work_sync(&steam->unregister_work);
 
 	return ret;
 }
@@ -1447,32 +1313,36 @@ err_cancel_work:
 static void steam_remove(struct hid_device *hdev)
 {
 	struct steam_device *steam = hid_get_drvdata(hdev);
-	unsigned long flags;
 
 	if (!steam || hdev->group == HID_GROUP_STEAM) {
 		hid_hw_stop(hdev);
 		return;
 	}
 
-	hid_hw_close(hdev);
 	hid_destroy_device(steam->client_hdev);
-	spin_lock_irqsave(&steam->lock, flags);
-	steam->client_opened = 0;
-	spin_unlock_irqrestore(&steam->lock, flags);
+	cancel_delayed_work_sync(&steam->mode_switch);
 	cancel_work_sync(&steam->work_connect);
+	cancel_work_sync(&steam->rumble_work);
+	cancel_work_sync(&steam->unregister_work);
+	steam->client_hdev = NULL;
+	steam->client_opened = 0;
 	if (steam->quirks & STEAM_QUIRK_WIRELESS) {
 		hid_info(hdev, "Steam wireless receiver disconnected");
 	}
-	steam_unregister(steam);
+	hid_hw_close(hdev);
 	hid_hw_stop(hdev);
+	steam_unregister(steam);
 }
 
 static void steam_do_connect_event(struct steam_device *steam, bool connected)
 {
+	unsigned long flags;
 	bool changed;
 
+	spin_lock_irqsave(&steam->lock, flags);
 	changed = steam->connected != connected;
 	steam->connected = connected;
+	spin_unlock_irqrestore(&steam->lock, flags);
 
 	if (changed && schedule_work(&steam->work_connect) == 0)
 		dbg_hid("%s: connected=%d event already queued\n",
@@ -1484,43 +1354,11 @@ static void steam_do_connect_event(struct steam_device *steam, bool connected)
  * Clamp the values to 32767..-32767 so that the range is
  * symmetrical and can be negated safely.
  */
-static inline s16 steam_le16(const u8 *data)
+static inline s16 steam_le16(u8 *data)
 {
-	s16 x = (s16) get_unaligned_le16((const __le16 *)data);
+	s16 x = (s16) le16_to_cpup((__le16 *)data);
 
 	return x == -32768 ? -32767 : x;
-}
-
-struct steam_button_mapping {
-	int code;
-	u8 byte;
-	u8 bit;
-};
-
-struct steam_axis_mapping {
-	int code;
-	s8 sign;
-	u8 byte;
-};
-
-static void steam_map_buttons(struct input_dev *input,
-		const struct steam_button_mapping *mappings, const u8 *data)
-{
-	const struct steam_button_mapping *mapping;
-
-	for (mapping = mappings; mapping->code; mapping++)
-		input_report_key(input, mapping->code,
-			data[mapping->byte] & BIT(mapping->bit));
-}
-
-static void steam_map_axes(struct input_dev *input,
-		const struct steam_axis_mapping *mappings, const u8 *data)
-{
-	const struct steam_axis_mapping *mapping;
-
-	for (mapping = mappings; mapping->sign; mapping++)
-		input_report_abs(input, mapping->code,
-			mapping->sign * steam_le16(&data[mapping->byte]));
 }
 
 /*
@@ -1589,51 +1427,17 @@ static void steam_map_axes(struct input_dev *input,
  * 10.7  | --         | lpad_and_joy
  */
 
-static const struct steam_button_mapping steam_controller_button_mappings[] = {
-	{ BTN_TR2,		 8, 0 },
-	{ BTN_TL2,		 8, 1 },
-	{ BTN_TR,		 8, 2 },
-	{ BTN_TL,		 8, 3 },
-	{ BTN_Y,		 8, 4 },
-	{ BTN_B,		 8, 5 },
-	{ BTN_X,		 8, 6 },
-	{ BTN_A,		 8, 7 },
-	{ BTN_SELECT,		 9, 4 },
-	{ BTN_MODE,		 9, 5 },
-	{ BTN_START,		 9, 6 },
-	{ BTN_GRIPL,		 9, 7 },
-	{ BTN_GRIPR,		10, 0 },
-	{ BTN_THUMBR,		10, 2 },
-	{ BTN_THUMBL,		10, 6 },
-	{ BTN_THUMB2,		10, 4 },
-	{ BTN_DPAD_UP,		 9, 0 },
-	{ BTN_DPAD_RIGHT,	 9, 1 },
-	{ BTN_DPAD_LEFT,	 9, 2 },
-	{ BTN_DPAD_DOWN,	 9, 3 },
-	{ /* sentinel */ },
-};
-
-static const struct steam_axis_mapping steam_controller_axis_mappings[] = {
-	{ ABS_RX,  1, 20 },
-	{ ABS_RY, -1, 22 },
-	{ /* sentinel */ },
-};
-
-static const struct steam_axis_mapping steam_controller_imu_mappings[] = {
-	{ ABS_X,   1, 28 },
-	{ ABS_Z,  -1, 30 },
-	{ ABS_Y,   1, 32 },
-	{ ABS_RX,  1, 34 },
-	{ ABS_RZ,  1, 36 },
-	{ ABS_RY,  1, 38 },
-	{ /* sentinel */ },
-};
-
 static void steam_do_input_event(struct steam_device *steam,
 		struct input_dev *input, u8 *data)
 {
+	/* 24 bits of buttons */
+	u8 b8, b9, b10;
 	s16 x, y;
 	bool lpad_touched, lpad_and_joy;
+
+	b8 = data[8];
+	b9 = data[9];
+	b10 = data[10];
 
 	input_report_abs(input, ABS_HAT2Y, data[11]);
 	input_report_abs(input, ABS_HAT2X, data[12]);
@@ -1646,8 +1450,8 @@ static void steam_do_input_event(struct steam_device *steam,
 	 * joystick values.
 	 * (lpad_touched || lpad_and_joy) tells if the lpad is really touched.
 	 */
-	lpad_touched = data[10] & BIT(3);
-	lpad_and_joy = data[10] & BIT(7);
+	lpad_touched = b10 & BIT(3);
+	lpad_and_joy = b10 & BIT(7);
 	x = steam_le16(data + 16);
 	y = -steam_le16(data + 18);
 
@@ -1663,23 +1467,33 @@ static void steam_do_input_event(struct steam_device *steam,
 		input_report_abs(input, ABS_HAT0X, 0);
 		input_report_abs(input, ABS_HAT0Y, 0);
 	}
-	input_report_key(input, BTN_THUMB, lpad_touched || lpad_and_joy);
 
-	steam_map_buttons(input, steam_controller_button_mappings, data);
-	steam_map_axes(input, steam_controller_axis_mappings, data);
+	input_report_abs(input, ABS_RX, steam_le16(data + 20));
+	input_report_abs(input, ABS_RY, -steam_le16(data + 22));
+
+	input_event(input, EV_KEY, BTN_TR2, !!(b8 & BIT(0)));
+	input_event(input, EV_KEY, BTN_TL2, !!(b8 & BIT(1)));
+	input_event(input, EV_KEY, BTN_TR, !!(b8 & BIT(2)));
+	input_event(input, EV_KEY, BTN_TL, !!(b8 & BIT(3)));
+	input_event(input, EV_KEY, BTN_Y, !!(b8 & BIT(4)));
+	input_event(input, EV_KEY, BTN_B, !!(b8 & BIT(5)));
+	input_event(input, EV_KEY, BTN_X, !!(b8 & BIT(6)));
+	input_event(input, EV_KEY, BTN_A, !!(b8 & BIT(7)));
+	input_event(input, EV_KEY, BTN_SELECT, !!(b9 & BIT(4)));
+	input_event(input, EV_KEY, BTN_MODE, !!(b9 & BIT(5)));
+	input_event(input, EV_KEY, BTN_START, !!(b9 & BIT(6)));
+	input_event(input, EV_KEY, BTN_GRIPL, !!(b9 & BIT(7)));
+	input_event(input, EV_KEY, BTN_GRIPR, !!(b10 & BIT(0)));
+	input_event(input, EV_KEY, BTN_THUMBR, !!(b10 & BIT(2)));
+	input_event(input, EV_KEY, BTN_THUMBL, !!(b10 & BIT(6)));
+	input_event(input, EV_KEY, BTN_THUMB, lpad_touched || lpad_and_joy);
+	input_event(input, EV_KEY, BTN_THUMB2, !!(b10 & BIT(4)));
+	input_event(input, EV_KEY, BTN_DPAD_UP, !!(b9 & BIT(0)));
+	input_event(input, EV_KEY, BTN_DPAD_RIGHT, !!(b9 & BIT(1)));
+	input_event(input, EV_KEY, BTN_DPAD_LEFT, !!(b9 & BIT(2)));
+	input_event(input, EV_KEY, BTN_DPAD_DOWN, !!(b9 & BIT(3)));
 
 	input_sync(input);
-}
-
-static void steam_do_sensors_event(struct steam_device *steam,
-		struct input_dev *sensors, u8 *data)
-{
-	steam->sensor_timestamp_us += steam->sensor_update_rate_us;
-
-	input_event(sensors, EV_MSC, MSC_TIMESTAMP, steam->sensor_timestamp_us);
-	steam_map_axes(sensors, steam_controller_imu_mappings, data);
-
-	input_sync(sensors);
 }
 
 /*
@@ -1780,68 +1594,23 @@ static void steam_do_sensors_event(struct steam_device *steam,
  *  15.6 | --         | unknown
  *  15.7 | --         | unknown
  */
-
-static const struct steam_button_mapping steam_deck_button_mappings[] = {
-	{ BTN_TR2,		 8, 0 },
-	{ BTN_TL2,		 8, 1 },
-	{ BTN_TR,		 8, 2 },
-	{ BTN_TL,		 8, 3 },
-	{ BTN_Y,		 8, 4 },
-	{ BTN_B,		 8, 5 },
-	{ BTN_X,		 8, 6 },
-	{ BTN_A,		 8, 7 },
-	{ BTN_SELECT,		 9, 4 },
-	{ BTN_MODE,		 9, 5 },
-	{ BTN_START,		 9, 6 },
-	{ BTN_GRIPL2,		 9, 7 },
-	{ BTN_GRIPR2,		10, 0 },
-	{ BTN_THUMBL,		10, 6 },
-	{ BTN_THUMBR,		11, 2 },
-	{ BTN_DPAD_UP,		 9, 0 },
-	{ BTN_DPAD_RIGHT,	 9, 1 },
-	{ BTN_DPAD_LEFT,	 9, 2 },
-	{ BTN_DPAD_DOWN,	 9, 3 },
-	{ BTN_THUMB,		10, 1 },
-	{ BTN_THUMB2,		10, 2 },
-	{ BTN_GRIPL,		13, 1 },
-	{ BTN_GRIPR,		13, 2 },
-	{ BTN_BASE,		14, 2 },
-	{ /* sentinel */ },
-};
-
-static const struct steam_axis_mapping steam_deck_axis_mappings[] = {
-	{ ABS_X,	 1, 48 },
-	{ ABS_Y,	-1, 50 },
-	{ ABS_RX,	 1, 52 },
-	{ ABS_RY,	-1, 54 },
-	{ ABS_HAT2Y,	 1, 44 },
-	{ ABS_HAT2X,	 1, 46 },
-	{ /* sentinel */ },
-};
-
-static const struct steam_axis_mapping steam_deck_imu_mappings[] = {
-	{ ABS_X,   1, 24 },
-	{ ABS_Z,  -1, 26 },
-	{ ABS_Y,   1, 28 },
-	{ ABS_RX,  1, 30 },
-	{ ABS_RZ, -1, 32 },
-	{ ABS_RY,  1, 34 },
-	{ /* sentinel */ },
-};
-
 static void steam_do_deck_input_event(struct steam_device *steam,
 		struct input_dev *input, u8 *data)
 {
-	bool start_pressed;
+	u8 b8, b9, b10, b11, b13, b14;
 	bool lpad_touched, rpad_touched;
 
-	start_pressed = data[9] & BIT(6);
+	b8 = data[8];
+	b9 = data[9];
+	b10 = data[10];
+	b11 = data[11];
+	b13 = data[13];
+	b14 = data[14];
 
-	if (!start_pressed && steam->did_mode_switch) {
+	if (!(b9 & BIT(6)) && steam->did_mode_switch) {
 		steam->did_mode_switch = false;
 		cancel_delayed_work(&steam->mode_switch);
-	} else if (!steam->client_opened && start_pressed && !steam->did_mode_switch) {
-		hid_dbg(steam->hdev, "%s: doing mode switch\n", __func__);
+	} else if (!steam->client_opened && (b9 & BIT(6)) && !steam->did_mode_switch) {
 		steam->did_mode_switch = true;
 		schedule_delayed_work(&steam->mode_switch, 45 * HZ / 100);
 	}
@@ -1849,8 +1618,8 @@ static void steam_do_deck_input_event(struct steam_device *steam,
 	if (!steam->gamepad_mode && lizard_mode)
 		return;
 
-	lpad_touched = data[10] & BIT(3);
-	rpad_touched = data[10] & BIT(4);
+	lpad_touched = b10 & BIT(3);
+	rpad_touched = b10 & BIT(4);
 
 	if (lpad_touched) {
 		input_report_abs(input, ABS_HAT0X, steam_le16(data + 16));
@@ -1868,8 +1637,38 @@ static void steam_do_deck_input_event(struct steam_device *steam,
 		input_report_abs(input, ABS_HAT1Y, 0);
 	}
 
-	steam_map_buttons(input, steam_deck_button_mappings, data);
-	steam_map_axes(input, steam_deck_axis_mappings, data);
+	input_report_abs(input, ABS_X, steam_le16(data + 48));
+	input_report_abs(input, ABS_Y, -steam_le16(data + 50));
+	input_report_abs(input, ABS_RX, steam_le16(data + 52));
+	input_report_abs(input, ABS_RY, -steam_le16(data + 54));
+
+	input_report_abs(input, ABS_HAT2Y, steam_le16(data + 44));
+	input_report_abs(input, ABS_HAT2X, steam_le16(data + 46));
+
+	input_event(input, EV_KEY, BTN_TR2, !!(b8 & BIT(0)));
+	input_event(input, EV_KEY, BTN_TL2, !!(b8 & BIT(1)));
+	input_event(input, EV_KEY, BTN_TR, !!(b8 & BIT(2)));
+	input_event(input, EV_KEY, BTN_TL, !!(b8 & BIT(3)));
+	input_event(input, EV_KEY, BTN_Y, !!(b8 & BIT(4)));
+	input_event(input, EV_KEY, BTN_B, !!(b8 & BIT(5)));
+	input_event(input, EV_KEY, BTN_X, !!(b8 & BIT(6)));
+	input_event(input, EV_KEY, BTN_A, !!(b8 & BIT(7)));
+	input_event(input, EV_KEY, BTN_SELECT, !!(b9 & BIT(4)));
+	input_event(input, EV_KEY, BTN_MODE, !!(b9 & BIT(5)));
+	input_event(input, EV_KEY, BTN_START, !!(b9 & BIT(6)));
+	input_event(input, EV_KEY, BTN_GRIPL2, !!(b9 & BIT(7)));
+	input_event(input, EV_KEY, BTN_GRIPR2, !!(b10 & BIT(0)));
+	input_event(input, EV_KEY, BTN_THUMBL, !!(b10 & BIT(6)));
+	input_event(input, EV_KEY, BTN_THUMBR, !!(b11 & BIT(2)));
+	input_event(input, EV_KEY, BTN_DPAD_UP, !!(b9 & BIT(0)));
+	input_event(input, EV_KEY, BTN_DPAD_RIGHT, !!(b9 & BIT(1)));
+	input_event(input, EV_KEY, BTN_DPAD_LEFT, !!(b9 & BIT(2)));
+	input_event(input, EV_KEY, BTN_DPAD_DOWN, !!(b9 & BIT(3)));
+	input_event(input, EV_KEY, BTN_THUMB, !!(b10 & BIT(1)));
+	input_event(input, EV_KEY, BTN_THUMB2, !!(b10 & BIT(2)));
+	input_event(input, EV_KEY, BTN_GRIPL, !!(b13 & BIT(1)));
+	input_event(input, EV_KEY, BTN_GRIPR, !!(b13 & BIT(2)));
+	input_event(input, EV_KEY, BTN_BASE, !!(b14 & BIT(2)));
 
 	input_sync(input);
 }
@@ -1877,13 +1676,25 @@ static void steam_do_deck_input_event(struct steam_device *steam,
 static void steam_do_deck_sensors_event(struct steam_device *steam,
 		struct input_dev *sensors, u8 *data)
 {
-	steam->sensor_timestamp_us += steam->sensor_update_rate_us;
+	/*
+	 * The deck input report is received every 4 ms on average,
+	 * with a jitter of +/- 4 ms even though the USB descriptor claims
+	 * that it uses 1 kHz.
+	 * Since the HID report does not include a sensor timestamp,
+	 * use a fixed increment here.
+	 */
+	steam->sensor_timestamp_us += 4000;
 
 	if (!steam->gamepad_mode && lizard_mode)
 		return;
 
 	input_event(sensors, EV_MSC, MSC_TIMESTAMP, steam->sensor_timestamp_us);
-	steam_map_axes(sensors, steam_deck_imu_mappings, data);
+	input_report_abs(sensors, ABS_X, steam_le16(data + 24));
+	input_report_abs(sensors, ABS_Z, -steam_le16(data + 26));
+	input_report_abs(sensors, ABS_Y, steam_le16(data + 28));
+	input_report_abs(sensors, ABS_RX, steam_le16(data + 30));
+	input_report_abs(sensors, ABS_RZ, -steam_le16(data + 32));
+	input_report_abs(sensors, ABS_RY, steam_le16(data + 34));
 
 	input_sync(sensors);
 }
@@ -1901,6 +1712,8 @@ static void steam_do_deck_sensors_event(struct steam_device *steam,
 static void steam_do_battery_event(struct steam_device *steam,
 		struct power_supply *battery, u8 *data)
 {
+	unsigned long flags;
+
 	s16 volts = steam_le16(data + 12);
 	u8 batt = data[14];
 
@@ -1908,8 +1721,10 @@ static void steam_do_battery_event(struct steam_device *steam,
 	rcu_read_lock();
 	battery = rcu_dereference(steam->battery);
 	if (likely(battery)) {
+		spin_lock_irqsave(&steam->lock, flags);
 		steam->voltage = volts;
 		steam->battery_charge = batt;
+		spin_unlock_irqrestore(&steam->lock, flags);
 		power_supply_changed(battery);
 	}
 	rcu_read_unlock();
@@ -1927,7 +1742,6 @@ static int steam_raw_event(struct hid_device *hdev,
 	if (!steam)
 		return 0;
 
-	guard(spinlock_irqsave)(&steam->lock);
 	if (steam->client_opened)
 		hid_input_report(steam->client_hdev, HID_FEATURE_REPORT,
 				data, size, 0);
@@ -1959,9 +1773,6 @@ static int steam_raw_event(struct hid_device *hdev,
 		input = rcu_dereference(steam->input);
 		if (likely(input))
 			steam_do_input_event(steam, input, data);
-		sensors = rcu_dereference(steam->sensors);
-		if (likely(sensors))
-			steam_do_sensors_event(steam, sensors, data);
 		rcu_read_unlock();
 		break;
 	case ID_CONTROLLER_DECK_STATE:
@@ -2015,8 +1826,6 @@ static int steam_param_set_lizard_mode(const char *val,
 {
 	struct steam_device *steam;
 	int ret;
-	bool client_opened;
-	unsigned long flags;
 
 	ret = param_set_bool(val, kp);
 	if (ret)
@@ -2024,13 +1833,8 @@ static int steam_param_set_lizard_mode(const char *val,
 
 	mutex_lock(&steam_devices_lock);
 	list_for_each_entry(steam, &steam_devices, list) {
-		spin_lock_irqsave(&steam->lock, flags);
-		client_opened = steam->client_opened;
-		spin_unlock_irqrestore(&steam->lock, flags);
-		if (!client_opened) {
-			guard(mutex)(&steam->report_mutex);
+		if (!steam->client_opened)
 			steam_set_lizard_mode(steam, lizard_mode);
-		}
 	}
 	mutex_unlock(&steam_devices_lock);
 	return 0;

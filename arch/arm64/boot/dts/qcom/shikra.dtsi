@@ -1792,8 +1792,8 @@
 			interconnect-names = "pcie-mem",
 					     "cpu-pcie";
 
-			iommu-map = <0x0 &apps_smmu 0x800 0x0 0x1>,
-				    <0x100 &apps_smmu 0x801 0x0 0x1>;
+			iommu-map = <0x0 &apps_smmu 0x800 0x1>,
+				    <0x100 &apps_smmu 0x801 0x1>;
 
 			resets = <&gcc GCC_PCIE_BCR>;
 			reset-names = "pci";
@@ -5085,6 +5085,12 @@
 					hysteresis = <5000>;
 					type = "hot";
 				};
+
+				cpu00-critical {
+					temperature = <115000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
 			};
 		};
 
@@ -5096,6 +5102,12 @@
 					temperature = <110000>;
 					hysteresis = <5000>;
 					type = "hot";
+				};
+
+				cpu01-critical {
+					temperature = <115000>;
+					hysteresis = <0>;
+					type = "critical";
 				};
 			};
 		};
@@ -5109,6 +5121,12 @@
 					hysteresis = <5000>;
 					type = "hot";
 				};
+
+				cpu10-critical {
+					temperature = <115000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
 			};
 		};
 
@@ -5121,6 +5139,12 @@
 					hysteresis = <5000>;
 					type = "hot";
 				};
+
+				cpu11-critical {
+					temperature = <115000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
 			};
 		};
 
@@ -5132,6 +5156,12 @@
 					temperature = <110000>;
 					hysteresis = <5000>;
 					type = "hot";
+				};
+
+				cpuss0-critical {
+					temperature = <115000>;
+					hysteresis = <0>;
+					type = "critical";
 				};
 			};
 		};
@@ -5267,6 +5297,12 @@
 					hysteresis = <5000>;
 					type = "hot";
 				};
+
+				cpu02-critical {
+					temperature = <115000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
 			};
 		};
 
@@ -5278,6 +5314,12 @@
 					temperature = <110000>;
 					hysteresis = <5000>;
 					type = "hot";
+				};
+
+				cpuss1-critical {
+					temperature = <115000>;
+					hysteresis = <0>;
+					type = "critical";
 				};
 			};
 		};

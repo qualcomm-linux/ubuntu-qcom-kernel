@@ -1067,8 +1067,7 @@ static inline void vma_flags_clear_all(vma_flags_t *flags)
  * IMPORTANT: This does not overwrite bytes past the first system word. The
  * caller must account for this.
  */
-static __always_inline void vma_flags_overwrite_word(vma_flags_t *flags,
-		unsigned long value)
+static inline void vma_flags_overwrite_word(vma_flags_t *flags, unsigned long value)
 {
 	unsigned long *bitmap = flags->__vma_flags;
 
@@ -1081,8 +1080,7 @@ static __always_inline void vma_flags_overwrite_word(vma_flags_t *flags,
  * IMPORTANT: This does not overwrite bytes past the first system word. The
  * caller must account for this.
  */
-static __always_inline void vma_flags_overwrite_word_once(vma_flags_t *flags,
-		unsigned long value)
+static inline void vma_flags_overwrite_word_once(vma_flags_t *flags, unsigned long value)
 {
 	unsigned long *bitmap = flags->__vma_flags;
 
@@ -1090,8 +1088,7 @@ static __always_inline void vma_flags_overwrite_word_once(vma_flags_t *flags,
 }
 
 /* Update the first system word of VMA flags setting bits, non-atomically. */
-static __always_inline void vma_flags_set_word(vma_flags_t *flags,
-		unsigned long value)
+static inline void vma_flags_set_word(vma_flags_t *flags, unsigned long value)
 {
 	unsigned long *bitmap = flags->__vma_flags;
 
@@ -1099,8 +1096,7 @@ static __always_inline void vma_flags_set_word(vma_flags_t *flags,
 }
 
 /* Update the first system word of VMA flags clearing bits, non-atomically. */
-static __always_inline void vma_flags_clear_word(vma_flags_t *flags,
-		unsigned long value)
+static inline void vma_flags_clear_word(vma_flags_t *flags, unsigned long value)
 {
 	unsigned long *bitmap = flags->__vma_flags;
 
@@ -1224,9 +1220,6 @@ struct mm_struct {
 		 * mmap_lock.
 		 */
 		seqcount_t mm_lock_seq;
-#endif
-#ifdef CONFIG_FUTEX
-		atomic64_t			futex_unique_id;
 #endif
 #ifdef CONFIG_FUTEX_PRIVATE_HASH
 		struct mutex			futex_hash_lock;

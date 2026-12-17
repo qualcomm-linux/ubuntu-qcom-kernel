@@ -197,6 +197,10 @@ struct svm_nested_state {
 	 */
 	void *msrpm;
 
+	/* A VMRUN has started but has not yet been performed, so
+	 * we cannot inject a nested vmexit yet.  */
+	bool nested_run_pending;
+
 	/* cache for control fields of the guest */
 	struct vmcb_ctrl_area_cached ctl;
 
@@ -345,7 +349,6 @@ struct svm_cpu_data {
 	u32 next_asid;
 	u32 min_asid;
 
-	bool flush_all_asids;
 	bool bp_spec_reduce_set;
 
 	struct vmcb *save_area;

@@ -8,16 +8,16 @@
 
 #include <dt-bindings/gpio/gpio.h>
 
-&{/} {
-	vmmc_sdc: regulator-mmc-sdc {
-		compatible = "regulator-fixed";
+/ {
+        vmmc_sdc: regulator-mmc-sdc {
+                compatible = "regulator-fixed";
 
-		regulator-name = "vmmc_sdc";
-		regulator-min-microvolt = <2950000>;
-		regulator-max-microvolt = <2950000>;
-	};
+                regulator-name = "vmmc_sdc";
+                regulator-min-microvolt = <2950000>;
+                regulator-max-microvolt = <2950000>;
+        };
 
-	vreg_sdc: regulator-sdc {
+        vreg_sdc: regulator-sdc {
 		compatible = "regulator-gpio";
 
 		regulator-name = "vreg_sdc";
@@ -29,7 +29,7 @@
 		states = <1800000 1>, <2950000 0>;
 
 		startup-delay-us = <100>;
-	};
+        };
 };
 
 &sdhc_1 {
@@ -64,9 +64,9 @@
 };
 
 &tlmm {
-	sd_cd: sd-cd-state {
-		pins = "gpio11";
-		function = "gpio";
-		bias-pull-up;
-	};
+        sd_cd: sd-cd-state {
+                pins = "gpio11";
+                function = "gpio";
+                bias-pull-up;
+        };
 };

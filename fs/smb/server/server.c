@@ -96,7 +96,7 @@ static inline int check_conn_state(struct ksmbd_work *work)
 
 	if (ksmbd_conn_exiting(work->conn) ||
 	    ksmbd_conn_need_reconnect(work->conn)) {
-		rsp_hdr = work->response_buf;
+		rsp_hdr = smb_get_msg(work->response_buf);
 		rsp_hdr->Status.CifsError = STATUS_CONNECTION_DISCONNECTED;
 		return 1;
 	}
@@ -172,28 +172,10 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 
 	if (conn->ops->is_transform_hdr &&
 	    conn->ops->is_transform_hdr(work->request_buf)) {
-		u64 tr_sess_id;
-
-		if (get_rfc1002_len(work->request_buf) <
-		    sizeof(struct smb2_transform_hdr)) {
-			ksmbd_conn_abort(conn);
-			return;
-		}
-		tr_sess_id = le64_to_cpu(((struct smb2_transform_hdr *)
-				smb_get_msg(work->request_buf))->SessionId);
-
 		rc = conn->ops->decrypt_req(work);
-		if (rc < 0) {
-			ksmbd_conn_abort(conn);
+		if (rc < 0)
 			return;
-		}
 		work->encrypted = true;
-
-		rc = ksmbd_check_transform_session(work, tr_sess_id);
-		if (rc < 0) {
-			ksmbd_conn_abort(conn);
-			return;
-		}
 	}
 
 	if (conn->ops->allocate_rsp_buf(work))
@@ -216,12 +198,6 @@ static void __handle_ksmbd_work(struct ksmbd_work *work,
 				else
 					conn->ops->set_rsp_status(work,
 						STATUS_USER_SESSION_DELETED);
-				if (conn->ops->is_sign_req(work, conn->ops->get_cmd_val(work))) {
-					struct smb2_hdr *rsp_hdr;
-
-					rsp_hdr = ksmbd_resp_buf_curr(work);
-					rsp_hdr->Flags |= SMB2_FLAGS_SIGNED;
-				}
 				goto send;
 			} else if (rc > 0) {
 				rc = conn->ops->get_ksmbd_tcon(work);
@@ -310,7 +286,6 @@ static void handle_ksmbd_work(struct work_struct *wk)
 static int queue_ksmbd_work(struct ksmbd_conn *conn)
 {
 	struct ksmbd_work *work;
-	bool wait_for_neg = ksmbd_conn_new(conn) || ksmbd_conn_need_negotiate(conn);
 	int err;
 
 	err = ksmbd_init_smb_server(conn);
@@ -333,10 +308,6 @@ static int queue_ksmbd_work(struct ksmbd_conn *conn)
 	conn->last_active = jiffies;
 	INIT_WORK(&work->work, handle_ksmbd_work);
 	ksmbd_queue_work(work);
-	/* Negotiation can change conn->ops, finish it before reading another PDU. */
-	if (wait_for_neg)
-		wait_event(conn->req_running_q,
-			   atomic_read(&conn->req_running) == 0);
 	return 0;
 }
 
@@ -588,25 +559,18 @@ static int __init ksmbd_server_init(void)
 		return ret;
 	}
 
-	ret = ksmbd_proc_init();
-	if (ret)
-		goto err_unregister;
-
-	if (create_proc_sessions())
-		pr_warn("Unable to create sessions procfs entry\n");
-
-	if (create_proc_shares())
-		pr_warn("Unable to create shares procfs entry\n");
+	ksmbd_proc_init();
+	create_proc_sessions();
 
 	ksmbd_server_tcp_callbacks_init();
 
 	ret = server_conf_init();
 	if (ret)
-		goto err_proc_cleanup;
+		goto err_unregister;
 
 	ret = ksmbd_work_pool_init();
 	if (ret)
-		goto err_proc_cleanup;
+		goto err_unregister;
 
 	ret = ksmbd_init_file_cache();
 	if (ret)
@@ -652,8 +616,6 @@ err_exit_file_cache:
 	ksmbd_exit_file_cache();
 err_destroy_work_pools:
 	ksmbd_work_pool_destroy();
-err_proc_cleanup:
-	ksmbd_proc_cleanup();
 err_unregister:
 	class_unregister(&ksmbd_control_class);
 

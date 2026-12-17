@@ -127,18 +127,6 @@ static void qcom_adreno_smmu_get_fault_info(const void *cookie,
 	struct arm_smmu_cfg *cfg = &smmu_domain->cfg;
 	struct arm_smmu_device *smmu = smmu_domain->smmu;
 
-	/*
-	 * A fault can only fire while the SMMU is active (GPU is issuing
-	 * transactions). Use get_if_active so that if by a rare race the
-	 * device has already suspended, we skip the register reads rather
-	 * than triggering a cold resume which would call device_reset and
-	 * destroy the fault state we are trying to capture.
-	 */
-	if (pm_runtime_get_if_active(smmu->dev) <= 0) {
-		dev_warn(smmu->dev, "get_fault_info: device not active, skipping\n");
-		return;
-	}
-
 	info->fsr = arm_smmu_cb_read(smmu, cfg->cbndx, ARM_SMMU_CB_FSR);
 	info->fsynr0 = arm_smmu_cb_read(smmu, cfg->cbndx, ARM_SMMU_CB_FSYNR0);
 	info->fsynr1 = arm_smmu_cb_read(smmu, cfg->cbndx, ARM_SMMU_CB_FSYNR1);
@@ -146,8 +134,6 @@ static void qcom_adreno_smmu_get_fault_info(const void *cookie,
 	info->cbfrsynra = arm_smmu_gr1_read(smmu, ARM_SMMU_GR1_CBFRSYNRA(cfg->cbndx));
 	info->ttbr0 = arm_smmu_cb_readq(smmu, cfg->cbndx, ARM_SMMU_CB_TTBR0);
 	info->contextidr = arm_smmu_cb_read(smmu, cfg->cbndx, ARM_SMMU_CB_CONTEXTIDR);
-
-	pm_runtime_put_autosuspend(smmu->dev);
 }
 
 static void qcom_adreno_smmu_set_stall(const void *cookie, bool enabled)
@@ -273,7 +259,6 @@ static int qcom_adreno_smmu_set_ttbr0_cfg(const void *cookie,
 	struct io_pgtable *pgtable = io_pgtable_ops_to_pgtable(smmu_domain->pgtbl_ops);
 	struct arm_smmu_cfg *cfg = &smmu_domain->cfg;
 	struct arm_smmu_cb *cb = &smmu_domain->smmu->cbs[cfg->cbndx];
-	int ret;
 
 	/* The domain must have split pagetables already enabled */
 	if (cb->tcr[0] & ARM_SMMU_TCR_EPD1)
@@ -303,15 +288,7 @@ static int qcom_adreno_smmu_set_ttbr0_cfg(const void *cookie,
 		cb->ttbr[0] |= FIELD_PREP(ARM_SMMU_TTBRn_ASID, cb->cfg->asid);
 	}
 
-	ret = pm_runtime_resume_and_get(smmu_domain->smmu->dev);
-	if (ret < 0) {
-		dev_err(smmu_domain->smmu->dev, "failed to get runtime PM: %d\n", ret);
-		return -ENODEV;
-	}
-
 	arm_smmu_write_context_bank(smmu_domain->smmu, cb->cfg->cbndx);
-
-	pm_runtime_put_autosuspend(smmu_domain->smmu->dev);
 
 	return 0;
 }
@@ -437,27 +414,8 @@ static const struct of_device_id qcom_smmu_client_of_match[] __maybe_unused = {
 	{ .compatible = "qcom,sm6375-mdss" },
 	{ .compatible = "qcom,sm8150-mdss" },
 	{ .compatible = "qcom,sm8250-mdss" },
-	{ .compatible = "qcom,sm8450-mdss" },
 	{ .compatible = "qcom,x1e80100-mdss" },
 	{ }
-};
-
-static const char * const qcom_smmu_500_tlbival_errata[] = {
-	"qcom,eliza-smmu-500",
-	"qcom,glymur-smmu-500",
-	"qcom,hawi-smmu-500",
-	"qcom,ipq9650-smmu-500",
-	"qcom,kaanapali-smmu-500",
-	"qcom,maili-smmu-500",
-	"qcom,milos-smmu-500",
-	"qcom,nord-smmu-500",
-	"qcom,sdx75-smmu-500",
-	"qcom,shikra-smmu-500",
-	"qcom,sm8550-smmu-500",
-	"qcom,sm8650-smmu-500",
-	"qcom,sm8750-smmu-500",
-	"qcom,x1e80100-smmu-500",
-	NULL,
 };
 
 static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
@@ -469,15 +427,13 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 	int cbndx = smmu_domain->cfg.cbndx;
 
 	smmu_domain->cfg.flush_walk_prefer_tlbiasid = true;
-
 	/*
 	 * Qualcomm SMMU-500 has an issue with TLBIVA/TLBIVAL where only
 	 * the base-page-size entry at the base IOVA is invalidated. Force
-	 * the minimum page granule on affected SoCs to ensure the full range
-	 * is covered.
+	 * the minimum page granule to ensure the full range is covered.
 	 */
-	if (of_device_compatible_match(smmu->dev->of_node,
-				       qcom_smmu_500_tlbival_errata))
+	if (of_device_is_compatible(smmu->dev->of_node, "qcom,glymur-smmu-500") ||
+	    of_device_is_compatible(smmu->dev->of_node, "qcom,x1e80100-smmu-500"))
 		smmu_domain->cfg.force_min_tlbival_granule = true;
 
 	client_match = qsmmu->data->client_match;

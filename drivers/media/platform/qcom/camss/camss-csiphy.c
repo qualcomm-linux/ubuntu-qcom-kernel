@@ -634,16 +634,12 @@ static int csiphy_init_formats(struct v4l2_subdev *sd,
 	return csiphy_set_format(sd, fh ? fh->state : NULL, &format);
 }
 
-static bool __printf(2, 3)
-csiphy_match_clock_name(const char *clock_name, const char *format, ...)
+static bool csiphy_match_clock_name(const char *clock_name, const char *format,
+				    int index)
 {
 	char name[16]; /* csiphyXXX_timer\0 */
-	va_list args;
 
-	va_start(args, format);
-	vsnprintf(name, sizeof(name), format, args);
-	va_end(args);
-
+	snprintf(name, sizeof(name), format, index);
 	return !strcmp(clock_name, name);
 }
 

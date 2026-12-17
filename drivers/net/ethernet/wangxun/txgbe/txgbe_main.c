@@ -93,23 +93,11 @@ static void txgbe_module_detection_subtask(struct wx *wx)
 {
 	int err;
 
-	if (test_bit(WX_STATE_DOWN, wx->state) ||
-	    test_bit(WX_STATE_RESETTING, wx->state))
-		return;
-
 	if (!test_bit(WX_FLAG_NEED_MODULE_RESET, wx->flags))
 		return;
 
 	/* wait for SFF module ready */
 	msleep(200);
-
-	/* Re-check state to avoid racing with down/reset paths.
-	 * Module identification is deferred to the next up event,
-	 * so it is safe to bail out here.
-	 */
-	if (test_bit(WX_STATE_DOWN, wx->state) ||
-	    test_bit(WX_STATE_RESETTING, wx->state))
-		return;
 
 	err = txgbe_identify_module(wx);
 	if (err)
@@ -121,10 +109,6 @@ static void txgbe_module_detection_subtask(struct wx *wx)
 static void txgbe_link_config_subtask(struct wx *wx)
 {
 	int err;
-
-	if (test_bit(WX_STATE_DOWN, wx->state) ||
-	    test_bit(WX_STATE_RESETTING, wx->state))
-		return;
 
 	if (!test_bit(WX_FLAG_NEED_LINK_CONFIG, wx->flags))
 		return;
@@ -146,7 +130,6 @@ static void txgbe_service_task(struct work_struct *work)
 
 	txgbe_module_detection_subtask(wx);
 	txgbe_link_config_subtask(wx);
-	wx_update_stats(wx);
 
 	wx_service_event_complete(wx);
 }
@@ -167,7 +150,6 @@ static void txgbe_up_complete(struct wx *wx)
 
 	/* make sure to complete pre-operations */
 	smp_mb__before_atomic();
-	clear_bit(WX_STATE_DOWN, wx->state);
 	wx_napi_enable_all(wx);
 
 	switch (wx->mac.type) {
@@ -229,9 +211,6 @@ static void txgbe_disable_device(struct wx *wx)
 {
 	struct net_device *netdev = wx->netdev;
 	u32 i;
-
-	if (test_and_set_bit(WX_STATE_DOWN, wx->state))
-		return;
 
 	wx_disable_pcie_master(wx);
 	/* disable receives */
@@ -619,16 +598,20 @@ int txgbe_setup_tc(struct net_device *dev, u8 tc)
 
 static void txgbe_reinit_locked(struct wx *wx)
 {
+	int err = 0;
+
 	netif_trans_update(wx->netdev);
 
-	mutex_lock(&wx->reset_lock);
-	set_bit(WX_STATE_RESETTING, wx->state);
+	err = wx_set_state_reset(wx);
+	if (err) {
+		wx_err(wx, "wait device reset timeout\n");
+		return;
+	}
 
 	txgbe_down(wx);
 	txgbe_up(wx);
 
 	clear_bit(WX_STATE_RESETTING, wx->state);
-	mutex_unlock(&wx->reset_lock);
 }
 
 void txgbe_do_reset(struct net_device *netdev)

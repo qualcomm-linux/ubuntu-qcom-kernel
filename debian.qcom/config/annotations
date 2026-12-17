@@ -21,15 +21,6 @@ CONFIG_ARM_SMMU_DISABLE_BYPASS_BY_DEFAULT       note<'LP: #2102032'>
 CONFIG_CHR_DEV_SG                               policy<{'arm64': 'y', 'arm64-qcom': 'm'}>
 CONFIG_CHR_DEV_SG                               note<'TODO: update note'>
 
-CONFIG_CLK_X1E80100_CAMCC                       policy<{'arm64': 'y'}>
-CONFIG_CLK_X1E80100_CAMCC                       note<'builtin: apps_smmu camera TBU GDSC must register before built-in clients probe to avoid TLB-sync deadlock'>
-
-CONFIG_CLK_X1E80100_DISPCC                      policy<{'arm64': 'y'}>
-CONFIG_CLK_X1E80100_DISPCC                      note<'builtin: apps_smmu display TBU GDSC must register before built-in clients probe to avoid TLB-sync deadlock'>
-
-CONFIG_CLK_X1E80100_GPUCC                       policy<{'arm64': 'y'}>
-CONFIG_CLK_X1E80100_GPUCC                       note<'builtin: GPU TBU GDSC must register before built-in clients probe to avoid TLB-sync deadlock'>
-
 CONFIG_DRM_AMDGPU_CIK                           policy<{'arm64': '-'}>
 CONFIG_DRM_AMDGPU_CIK                           note<'for zesty'>
 
@@ -38,9 +29,6 @@ CONFIG_DRM_MGAG200                              note<'LP: #1693337'>
 
 CONFIG_DRM_NOVA                                 policy<{'arm64': '-'}>
 CONFIG_DRM_NOVA                                 note<'TODO: update note'>
-
-CONFIG_DRM_PANEL_ILITEK_ILI7807S                policy<{'arm64': 'm'}>
-CONFIG_DRM_PANEL_ILITEK_ILI7807S                note<'DLC0697 panel on Shikra EVK, renamed from DRM_PANEL_DLC0697; module like the other DRM panels and DRM_MSM'>
 
 CONFIG_EFI_ZBOOT                                policy<{'arm64': 'n'}>
 CONFIG_EFI_ZBOOT                                note<'we use arch/arm64/boot/Image.gz'>
@@ -72,8 +60,8 @@ CONFIG_IPMMU_VMSA                               note<'LP: #1718734'>
 CONFIG_KERNEL_ZSTD                              policy<{'arm64': '-'}>
 CONFIG_KERNEL_ZSTD                              note<'we use arch/arm64/boot/Image.gz'>
 
-CONFIG_KVM                                      policy<{'arm64': 'y'}>
-CONFIG_KVM                                      note<'Enabled on qcom-rt as well; no Kconfig-level RT/KVM conflict'>
+CONFIG_KVM                                      policy<{'arm64': 'y', 'arm64-qcom-rt': 'n'}>
+CONFIG_KVM                                      note<'TODO: update note'>
 
 CONFIG_MMC_SDHCI                                policy<{'arm64': 'y'}>
 CONFIG_MMC_SDHCI                                note<'installation essential on omap/highbank'>
@@ -265,7 +253,7 @@ CONFIG_ARCH_XGENE                               policy<{'arm64': 'n'}>
 CONFIG_ARCH_ZYNQMP                              policy<{'arm64': 'n'}>
 CONFIG_ARC_EMAC_CORE                            policy<{'arm64': '-'}>
 CONFIG_ARM64_CONTPTE                            policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
-CONFIG_ARM64_ERRATUM_834220                     policy<{'arm64': 'y'}>
+CONFIG_ARM64_ERRATUM_834220                     policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
 CONFIG_ARMADA_37XX_CLK                          policy<{'arm64': '-'}>
 CONFIG_ARMADA_37XX_RWTM_MBOX                    policy<{'arm64': '-'}>
 CONFIG_ARMADA_37XX_WATCHDOG                     policy<{'arm64': '-'}>
@@ -312,12 +300,8 @@ CONFIG_ASYNC_MEMCPY                             policy<{'arm64': 'm', 'arm64-qco
 CONFIG_ASYNC_PQ                                 policy<{'arm64': 'm', 'arm64-qcom': 'y'}>
 CONFIG_ASYNC_RAID6_RECOV                        policy<{'arm64': 'm', 'arm64-qcom': 'y'}>
 CONFIG_ASYNC_XOR                                policy<{'arm64': 'm', 'arm64-qcom': 'y'}>
-CONFIG_ATH10K_DEBUG                             policy<{'arm64': 'y'}>
 CONFIG_ATH10K_DFS_CERTIFIED                     policy<{'arm64': 'n'}>
-CONFIG_ATH11K_CFR                               policy<{'arm64': 'y'}>
 CONFIG_ATH11K_COREDUMP                          policy<{'arm64': '-'}>
-CONFIG_ATH11K_DEBUG                             policy<{'arm64': 'y'}>
-CONFIG_ATH12K_COREDUMP                          policy<{'arm64': 'y'}>
 CONFIG_ATH5K_TEST_CHANNELS                      policy<{'arm64': 'n'}>
 CONFIG_ATH6KL_REGDOMAIN                         policy<{'arm64': 'n'}>
 CONFIG_ATH9K_DFS_CERTIFIED                      policy<{'arm64': 'n'}>
@@ -822,6 +806,7 @@ CONFIG_DRM_NOUVEAU_GSP_DEFAULT                  policy<{'arm64': '-'}>
 CONFIG_DRM_NOUVEAU_SIL164                       policy<{'arm64': '-'}>
 CONFIG_DRM_NOUVEAU_SVM                          policy<{'arm64': '-'}>
 CONFIG_DRM_PANEL_BACKLIGHT_QUIRKS               policy<{'arm64': '-'}>
+CONFIG_DRM_PANEL_DLC0697                        policy<{'arm64': 'y'}>
 CONFIG_DRM_PANEL_FOCALTECH_OTA7290B             policy<{'arm64': 'n'}>
 CONFIG_DRM_PANIC_SCREEN_QR_CODE                 policy<{'arm64': '-'}>
 CONFIG_DRM_PL111                                policy<{'arm64': 'n'}>
@@ -988,7 +973,7 @@ CONFIG_GPIO_XGENE_SB                            policy<{'arm64': '-'}>
 CONFIG_GPIO_XLP                                 policy<{'arm64': '-'}>
 CONFIG_GPIO_ZYNQ                                policy<{'arm64': '-'}>
 CONFIG_GPIO_ZYNQMP_MODEPIN                      policy<{'arm64': '-'}>
-CONFIG_GUEST_PERF_EVENTS                        policy<{'arm64': 'y'}>
+CONFIG_GUEST_PERF_EVENTS                        policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
 CONFIG_GUNYAH                                   policy<{'arm64': '-'}>
 CONFIG_GUNYAH_DRIVERS                           policy<{'arm64': '-'}>
 CONFIG_GUNYAH_IOEVENTFD                         policy<{'arm64': '-'}>
@@ -999,15 +984,15 @@ CONFIG_GUNYAH_VCPU                              policy<{'arm64': '-'}>
 CONFIG_GUNYAH_WATCHDOG                          policy<{'arm64': 'y'}>
 CONFIG_HAVE_KERNEL_GZIP                         policy<{'arm64': '-'}>
 CONFIG_HAVE_KERNEL_ZSTD                         policy<{'arm64': '-'}>
-CONFIG_HAVE_KVM_CPU_RELAX_INTERCEPT             policy<{'arm64': 'y'}>
-CONFIG_HAVE_KVM_DIRTY_RING                      policy<{'arm64': 'y'}>
-CONFIG_HAVE_KVM_DIRTY_RING_ACQ_REL              policy<{'arm64': 'y'}>
-CONFIG_HAVE_KVM_IRQCHIP                         policy<{'arm64': 'y'}>
-CONFIG_HAVE_KVM_IRQ_BYPASS                      policy<{'arm64': 'y'}>
-CONFIG_HAVE_KVM_IRQ_ROUTING                     policy<{'arm64': 'y'}>
-CONFIG_HAVE_KVM_MSI                             policy<{'arm64': 'y'}>
-CONFIG_HAVE_KVM_READONLY_MEM                    policy<{'arm64': 'y'}>
-CONFIG_HAVE_KVM_VCPU_RUN_PID_CHANGE             policy<{'arm64': 'y'}>
+CONFIG_HAVE_KVM_CPU_RELAX_INTERCEPT             policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
+CONFIG_HAVE_KVM_DIRTY_RING                      policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
+CONFIG_HAVE_KVM_DIRTY_RING_ACQ_REL              policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
+CONFIG_HAVE_KVM_IRQCHIP                         policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
+CONFIG_HAVE_KVM_IRQ_BYPASS                      policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
+CONFIG_HAVE_KVM_IRQ_ROUTING                     policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
+CONFIG_HAVE_KVM_MSI                             policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
+CONFIG_HAVE_KVM_READONLY_MEM                    policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
+CONFIG_HAVE_KVM_VCPU_RUN_PID_CHANGE             policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
 CONFIG_HAVE_SCHED_AVG_IRQ                       policy<{'arm64-qcom-rt': 'y'}>
 CONFIG_HBMC_AM654                               policy<{'arm64': '-'}>
 CONFIG_HI3660_MBOX                              policy<{'arm64': '-'}>
@@ -1168,7 +1153,7 @@ CONFIG_IP_NF_TARGET_MASQUERADE                  policy<{'arm64': 'm', 'arm64-qco
 CONFIG_IP_NF_TARGET_NETMAP                      policy<{'arm64': 'm', 'arm64-qcom-rt': '-'}>
 CONFIG_IP_NF_TARGET_REDIRECT                    policy<{'arm64': 'm', 'arm64-qcom-rt': '-'}>
 CONFIG_IP_NF_TARGET_TTL                         policy<{'arm64': 'm', 'arm64-qcom-rt': '-'}>
-CONFIG_IRQ_BYPASS_MANAGER                       policy<{'arm64': 'y'}>
+CONFIG_IRQ_BYPASS_MANAGER                       policy<{'arm64': 'y', 'arm64-qcom-rt': 'm'}>
 CONFIG_IRQ_TIME_ACCOUNTING                      policy<{'arm64': 'n', 'arm64-qcom-rt': 'y'}>
 CONFIG_IR_GPIO_TX                               policy<{'arm64': 'm', 'arm64-qcom-rt': '-'}>
 CONFIG_IR_MESON                                 policy<{'arm64': '-'}>
@@ -1197,12 +1182,12 @@ CONFIG_KEYBOARD_SUN4I_LRADC                     policy<{'arm64': '-'}>
 CONFIG_KEYBOARD_TEGRA                           policy<{'arm64': '-'}>
 CONFIG_KHADAS_MCU_FAN_THERMAL                   policy<{'arm64': '-'}>
 CONFIG_KUNPENG_HCCS                             policy<{'arm64': '-'}>
-CONFIG_KVM_COMMON                               policy<{'arm64': 'y'}>
-CONFIG_KVM_GENERIC_DIRTYLOG_READ_PROTECT        policy<{'arm64': 'y'}>
-CONFIG_KVM_GENERIC_HARDWARE_ENABLING            policy<{'arm64': 'y'}>
-CONFIG_KVM_GUEST_MEMFD                          policy<{'arm64': 'y'}>
-CONFIG_KVM_MMIO                                 policy<{'arm64': 'y'}>
-CONFIG_KVM_VFIO                                 policy<{'arm64': 'y'}>
+CONFIG_KVM_COMMON                               policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
+CONFIG_KVM_GENERIC_DIRTYLOG_READ_PROTECT        policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
+CONFIG_KVM_GENERIC_HARDWARE_ENABLING            policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
+CONFIG_KVM_GUEST_MEMFD                          policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
+CONFIG_KVM_MMIO                                 policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
+CONFIG_KVM_VFIO                                 policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
 CONFIG_LAN966X_OIC                              policy<{'arm64': '-'}>
 CONFIG_LAN969X_SWITCH                           policy<{'arm64': '-'}>
 CONFIG_LEDS_SC27XX_BLTC                         policy<{'arm64': '-'}>
@@ -1378,7 +1363,7 @@ CONFIG_MV_XOR                                   policy<{'arm64': '-'}>
 CONFIG_MXC_CLK                                  policy<{'arm64': '-'}>
 CONFIG_MXC_CLK_SCU                              policy<{'arm64': '-'}>
 CONFIG_MXS_DMA                                  policy<{'arm64': '-'}>
-CONFIG_NEED_KVM_DIRTY_RING_WITH_BITMAP          policy<{'arm64': 'y'}>
+CONFIG_NEED_KVM_DIRTY_RING_WITH_BITMAP          policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
 CONFIG_NETFILTER_XTABLES_LEGACY                 policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
 CONFIG_NETFILTER_XT_TARGET_NOTRACK              policy<{'arm64': 'm', 'arm64-qcom-rt': '-'}>
 CONFIG_NETFILTER_XT_TARGET_TRACE                policy<{'arm64': 'm', 'arm64-qcom-rt': '-'}>
@@ -1410,7 +1395,7 @@ CONFIG_NPCM_ADC                                 policy<{'arm64': '-'}>
 CONFIG_NUMA_BALANCING                           policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
 CONFIG_NVEC_PAZ00                               policy<{'arm64': '-'}>
 CONFIG_NVEC_POWER                               policy<{'arm64': '-'}>
-CONFIG_NVHE_EL2_DEBUG                           policy<{'arm64': 'n'}>
+CONFIG_NVHE_EL2_DEBUG                           policy<{'arm64': 'n', 'arm64-qcom-rt': '-'}>
 CONFIG_NVMEM_APPLE_EFUSES                       policy<{'arm64': '-'}>
 CONFIG_NVMEM_APPLE_SPMI                         policy<{'arm64': '-'}>
 CONFIG_NVMEM_IMX_IIM                            policy<{'arm64': '-'}>
@@ -1505,7 +1490,6 @@ CONFIG_PCI_LAYERSCAPE                           policy<{'arm64': '-'}>
 CONFIG_PCI_LAYERSCAPE_EP                        policy<{'arm64': '-'}>
 CONFIG_PCI_PWRCTL                               policy<{'arm64': '-'}>
 CONFIG_PCI_PWRCTL_PWRSEQ                        policy<{'arm64': '-'}>
-CONFIG_PCI_PWRCTRL_SLOT                         policy<{'arm64': '-'}>
 CONFIG_PCI_PWRCTRL_TC9563                       policy<{'arm64': 'y'}>
 CONFIG_PCI_SKY1_HOST                            policy<{'arm64': '-'}>
 CONFIG_PCI_TEGRA                                policy<{'arm64': '-'}>
@@ -1801,11 +1785,11 @@ CONFIG_POWER_RESET_OCELOT_RESET                 policy<{'arm64': '-'}>
 CONFIG_POWER_RESET_ODROID_GO_ULTRA_POWEROFF     policy<{'arm64': '-'}>
 CONFIG_POWER_RESET_SC27XX                       policy<{'arm64': '-'}>
 CONFIG_POWER_RESET_TORADEX_EC                   policy<{'arm64': '-'}>
-CONFIG_PREEMPT_NOTIFIERS                        policy<{'arm64': 'y'}>
+CONFIG_PREEMPT_NOTIFIERS                        policy<{'arm64': 'y', 'arm64-qcom-rt': '-'}>
 CONFIG_PREEMPT_RT                               policy<{'arm64': 'n', 'arm64-qcom-rt': 'y'}>
 CONFIG_PREEMPT_RT_NEEDS_BH_LOCK                 policy<{'arm64-qcom-rt': 'n'}>
 CONFIG_PRU_REMOTEPROC                           policy<{'arm64': '-'}>
-CONFIG_PTDUMP_STAGE2_DEBUGFS                    policy<{'arm64': 'n'}>
+CONFIG_PTDUMP_STAGE2_DEBUGFS                    policy<{'arm64': 'n', 'arm64-qcom-rt': '-'}>
 CONFIG_PTP_QCOM_CLOCK_TSC                       policy<{'arm64': '-'}>
 CONFIG_PWC_RZV2M                                policy<{'arm64': '-'}>
 CONFIG_PWM_AIROHA                               policy<{'arm64': '-'}>
@@ -2071,7 +2055,7 @@ CONFIG_SAMPLE_CORESIGHT_SYSCFG                  policy<{'arm64': 'n'}>
 CONFIG_SATA_AHCI_SEATTLE                        policy<{'arm64': '-'}>
 CONFIG_SATA_RCAR                                policy<{'arm64': '-'}>
 CONFIG_SC27XX_ADC                               policy<{'arm64': '-'}>
-CONFIG_SCMI_QCOM_MEMLAT_DEVFREQ                 policy<{'arm64': 'm'}>
+CONFIG_SCMI_QCOM_MEMLAT_DEVFREQ                 policy<{'arm64': 'y'}>
 CONFIG_SCSI_UFS_AMD_VERSAL2                     policy<{'arm64': '-'}>
 CONFIG_SCSI_UFS_HISI                            policy<{'arm64': '-'}>
 CONFIG_SCSI_UFS_MEDIATEK                        policy<{'arm64': '-'}>
@@ -2092,7 +2076,7 @@ CONFIG_SENSORS_AMC6821                          policy<{'arm64': 'y'}>
 CONFIG_SENSORS_EMC2305                          policy<{'arm64': 'y'}>
 CONFIG_SENSORS_MACSMC_HWMON                     policy<{'arm64': '-'}>
 CONFIG_SENSORS_QCOM_BCL                         policy<{'arm64': '-'}>
-CONFIG_SENSORS_QCOM_SPMI_BCL                    policy<{'arm64': 'y'}>
+CONFIG_SENSORS_QCOM_SPMI_BCL                    policy<{'arm64': 'n'}>
 CONFIG_SENSORS_SA67MCU                          policy<{'arm64': '-'}>
 CONFIG_SENSORS_SG2042_MCU                       policy<{'arm64': '-'}>
 CONFIG_SENSORS_SL28CPLD                         policy<{'arm64': '-'}>
@@ -2592,7 +2576,6 @@ CONFIG_TURRIS_SIGNING_KEY                       policy<{'arm64': '-'}>
 CONFIG_ULTRASOC_SMB                             policy<{'arm64': 'n'}>
 CONFIG_USB_CDNS3_IMX                            policy<{'arm64': '-'}>
 CONFIG_USB_CDNS3_TI                             policy<{'arm64': '-'}>
-CONFIG_USB_CONN_GPIO                            policy<{'arm64': 'y'}>
 CONFIG_USB_DWC3_AM62                            policy<{'arm64': '-'}>
 CONFIG_USB_DWC3_APPLE                           policy<{'arm64': '-'}>
 CONFIG_USB_DWC3_IMX8MP                          policy<{'arm64': '-'}>
@@ -2606,7 +2589,6 @@ CONFIG_USB_EHCI_MV                              policy<{'arm64': '-'}>
 CONFIG_USB_EHCI_TEGRA                           policy<{'arm64': '-'}>
 CONFIG_USB_EMXX                                 policy<{'arm64': '-'}>
 CONFIG_USB_F_QDSS                               policy<{'arm64': '-'}>
-CONFIG_USB_GPIO_VBUS                            policy<{'arm64': '-'}>
 CONFIG_USB_HUB_USB5807                          policy<{'arm64': '-'}>
 CONFIG_USB_MTU3                                 policy<{'arm64': '-'}>
 CONFIG_USB_MTU3_DEBUG                           policy<{'arm64': '-'}>
@@ -2616,7 +2598,6 @@ CONFIG_USB_MTU3_HOST                            policy<{'arm64': '-'}>
 CONFIG_USB_MUSB_MEDIATEK                        policy<{'arm64': '-'}>
 CONFIG_USB_MUSB_SUNXI                           policy<{'arm64': '-'}>
 CONFIG_USB_MXS_PHY                              policy<{'arm64': '-'}>
-CONFIG_USB_ONBOARD_DEV                          policy<{'arm64': 'y'}>
 CONFIG_USB_RENESAS_USB3                         policy<{'arm64': '-'}>
 CONFIG_USB_RENESAS_USBF                         policy<{'arm64': '-'}>
 CONFIG_USB_RENESAS_USBHS                        policy<{'arm64': '-'}>

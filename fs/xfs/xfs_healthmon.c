@@ -245,9 +245,7 @@ xfs_healthmon_merge_events(
 	case XFS_HEALTHMON_DIOWRITE:
 	case XFS_HEALTHMON_DATALOST:
 		/* logically adjacent file ranges can merge */
-		if (existing->fino != new->fino ||
-		    existing->fgen != new->fgen ||
-		    existing->error != new->error)
+		if (existing->fino != new->fino || existing->fgen != new->fgen)
 			return false;
 
 		if (existing->fpos + existing->flen == new->fpos) {
@@ -274,13 +272,12 @@ __xfs_healthmon_insert(
 {
 	struct timespec64		now;
 
-	lockdep_assert_held(&hm->lock);
-
 	ktime_get_coarse_real_ts64(&now);
 	event->time_ns = (now.tv_sec * NSEC_PER_SEC) + now.tv_nsec;
 
 	event->next = hm->first_event;
-	hm->first_event = event;
+	if (!hm->first_event)
+		hm->first_event = event;
 	if (!hm->last_event)
 		hm->last_event = event;
 	xfs_healthmon_bump_events(hm);
@@ -296,8 +293,6 @@ __xfs_healthmon_push(
 	struct xfs_healthmon_event	*event)
 {
 	struct timespec64		now;
-
-	lockdep_assert_held(&hm->lock);
 
 	ktime_get_coarse_real_ts64(&now);
 	event->time_ns = (now.tv_sec * NSEC_PER_SEC) + now.tv_nsec;
@@ -335,10 +330,8 @@ xfs_healthmon_clear_lost_prev(
 	if (hm->events < XFS_HEALTHMON_MAX_EVENTS)
 		event = kmemdup(&lost_event, sizeof(struct xfs_healthmon_event),
 				GFP_NOFS);
-	if (!event) {
-		xfs_healthmon_bump_lost(hm);
+	if (!event)
 		return -ENOMEM;
-	}
 
 	__xfs_healthmon_push(hm, event);
 cleared:
@@ -422,10 +415,8 @@ xfs_healthmon_unmount(
 	 * There's nothing actionable for userspace after an unmount.  Once
 	 * we've inserted the unmount event, hm no longer owns that event.
 	 */
-	mutex_lock(&hm->lock);
 	__xfs_healthmon_insert(hm, hm->unmount_event);
 	hm->unmount_event = NULL;
-	mutex_unlock(&hm->lock);
 
 	xfs_healthmon_detach(hm);
 	xfs_healthmon_put(hm);
@@ -747,13 +738,6 @@ static const unsigned int type_map[] = {
 	[XFS_HEALTHMON_DATALOST]	= XFS_HEALTH_MONITOR_TYPE_DATALOST,
 };
 
-static inline bool
-xfs_healthmon_check_outbuffer_space(const struct xfs_healthmon *hm)
-{
-	return hm->bufhead + sizeof(struct xfs_health_monitor_event) <=
-		hm->bufsize;
-}
-
 /* Render event as a V0 structure */
 STATIC int
 xfs_healthmon_format_v0(
@@ -820,10 +804,10 @@ xfs_healthmon_format_v0(
 		break;
 	}
 
-	ASSERT(xfs_healthmon_check_outbuffer_space(hm));
+	ASSERT(hm->bufhead + sizeof(hme) <= hm->bufsize);
 
 	/* copy formatted object to the outbuf */
-	if (xfs_healthmon_check_outbuffer_space(hm)) {
+	if (hm->bufhead + sizeof(hme) <= hm->bufsize) {
 		memcpy(hm->buffer + hm->bufhead, &hme, sizeof(hme));
 		hm->bufhead += sizeof(hme);
 	}
@@ -906,11 +890,7 @@ xfs_healthmon_format_pop(
 {
 	struct xfs_healthmon_event *event;
 
-	/*
-	 * Don't bother if there's not enough space to format even one event in
-	 * the outbuffer.
-	 */
-	if (!xfs_healthmon_check_outbuffer_space(hm))
+	if (hm->bufhead + sizeof(*event) > hm->bufsize)
 		return NULL;
 
 	mutex_lock(&hm->lock);

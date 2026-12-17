@@ -14,13 +14,7 @@ use crate::{
     cpumask,
     device::{Bound, Device},
     devres,
-    error::{
-        code::*,
-        from_result,
-        to_result,
-        Result,
-        VTABLE_DEFAULT_ERROR, //
-    },
+    error::{code::*, from_err_ptr, from_result, to_result, Result, VTABLE_DEFAULT_ERROR},
     ffi::{c_char, c_ulong},
     prelude::*,
     types::ForeignOwnable,
@@ -35,10 +29,7 @@ use core::{
     marker::PhantomData,
     ops::{Deref, DerefMut},
     pin::Pin,
-    ptr::{
-        self,
-        NonNull, //
-    },
+    ptr,
 };
 
 use macros::vtable;
@@ -370,28 +361,23 @@ impl TableBuilder {
         }
     }
 
-    /// Adds a raw frequency-table entry.
-    fn push(&mut self, frequency: u32, flags: u32, driver_data: u32) -> Result {
+    /// Adds a new entry to the table.
+    pub fn add(&mut self, freq: Hertz, flags: u32, driver_data: u32) -> Result {
         // Adds the new entry at the end of the vector.
         Ok(self.entries.push(
             bindings::cpufreq_frequency_table {
                 flags,
                 driver_data,
-                frequency,
+                frequency: freq.as_khz() as u32,
             },
             GFP_KERNEL,
         )?)
     }
 
-    /// Adds a new entry to the table.
-    pub fn add(&mut self, freq: Hertz, flags: u32, driver_data: u32) -> Result {
-        self.push(freq.as_khz() as u32, flags, driver_data)
-    }
-
     /// Consumes the [`TableBuilder`] and returns [`TableBox`].
     pub fn to_table(mut self) -> Result<TableBox> {
         // Add last entry to the table.
-        self.push(bindings::CPUFREQ_TABLE_END as u32, 0, 0)?;
+        self.add(Hertz(c_ulong::MAX), 0, 0)?;
 
         TableBox::new(self.entries)
     }
@@ -696,13 +682,12 @@ struct PolicyCpu<'a>(&'a mut Policy);
 impl<'a> PolicyCpu<'a> {
     fn from_cpu(cpu: CpuId) -> Result<Self> {
         // SAFETY: It is safe to call `cpufreq_cpu_get` for any valid CPU.
-        let ptr =
-            NonNull::new(unsafe { bindings::cpufreq_cpu_get(u32::from(cpu)) }).ok_or(ENODEV)?;
+        let ptr = from_err_ptr(unsafe { bindings::cpufreq_cpu_get(u32::from(cpu)) })?;
 
         Ok(Self(
-            // SAFETY: `ptr` is non-NULL and `cpufreq_cpu_get()` took a reference on it, so it is
-            // valid for writing and remains valid for the lifetime of the returned reference.
-            unsafe { Policy::from_raw_mut(ptr.as_ptr()) },
+            // SAFETY: The `ptr` is guaranteed to be valid and remains valid for the lifetime of
+            // the returned reference.
+            unsafe { Policy::from_raw_mut(ptr) },
         ))
     }
 }
@@ -832,9 +817,7 @@ pub trait Driver {
     }
 
     /// Driver's `bios_limit` callback.
-    ///
-    /// Returns HW/BIOS max frequency limitations for the CPU.
-    fn bios_limit(_policy: &mut Policy) -> Result<u32> {
+    fn bios_limit(_policy: &mut Policy, _limit: &mut u32) -> Result {
         build_error!(VTABLE_DEFAULT_ERROR)
     }
 
@@ -1368,12 +1351,9 @@ impl<T: Driver> Registration<T> {
 
         from_result(|| {
             let mut policy = PolicyCpu::from_cpu(cpu_id)?;
-            let val = T::bios_limit(&mut policy)?;
+
             // SAFETY: `limit` is guaranteed by the C code to be valid.
-            unsafe {
-                *limit = val;
-            }
-            Ok(0)
+            T::bios_limit(&mut policy, &mut (unsafe { *limit })).map(|()| 0)
         })
     }
 

@@ -26,15 +26,8 @@
 #define QSERDES_PCS_SGMIIPHY_READY			BIT(7)
 #define QSERDES_COM_C_PLL_LOCKED			BIT(1)
 
-static const struct regulator_bulk_data qcom_dwmac_sgmii_phy_vregs[] = {
-	{ .supply = "vdda-0p9", .init_load_uA = 46000 },
-	{ .supply = "vdda-1p2", .init_load_uA = 15000 },
-};
-
-#define QCOM_SGMII_NUM_SUPPLIES		ARRAY_SIZE(qcom_dwmac_sgmii_phy_vregs)
-
 struct qcom_dwmac_sgmii_phy_data {
-	struct regulator_bulk_data *vregs;
+	struct regulator *vdda_0p9;
 	struct regmap *regmap;
 	struct clk *refclk;
 	int speed;
@@ -275,28 +268,22 @@ static int qcom_dwmac_sgmii_phy_calibrate(struct phy *phy)
 
 static int qcom_dwmac_sgmii_phy_power_on(struct phy *phy)
 {
-	struct qcom_dwmac_sgmii_phy_data *data = phy_get_drvdata(phy);
 	int ret;
+	struct qcom_dwmac_sgmii_phy_data *data = phy_get_drvdata(phy);
 
-	ret = regulator_bulk_enable(QCOM_SGMII_NUM_SUPPLIES, data->vregs);
+	ret = regulator_enable(data->vdda_0p9);
 	if (ret)
-		return ret;
+		goto out_ret;
 
 	ret = clk_prepare_enable(data->refclk);
 	if (ret)
-		goto err_disable_regulators;
-
-	ret = qcom_dwmac_sgmii_phy_calibrate(phy);
-	if (ret)
-		goto err_disable_clk;
+		goto out_reg_disable;
 
 	return 0;
 
-err_disable_clk:
-	clk_disable_unprepare(data->refclk);
-err_disable_regulators:
-	regulator_bulk_disable(QCOM_SGMII_NUM_SUPPLIES, data->vregs);
-
+out_reg_disable:
+	regulator_disable(data->vdda_0p9);
+out_ret:
 	return ret;
 }
 
@@ -312,7 +299,7 @@ static int qcom_dwmac_sgmii_phy_power_off(struct phy *phy)
 
 	clk_disable_unprepare(data->refclk);
 
-	regulator_bulk_disable(QCOM_SGMII_NUM_SUPPLIES, data->vregs);
+	regulator_disable(data->vdda_0p9);
 
 	return 0;
 }
@@ -323,9 +310,6 @@ static int qcom_dwmac_sgmii_phy_set_speed(struct phy *phy, int speed)
 
 	if (speed != data->speed)
 		data->speed = speed;
-
-	if (phy->power_count == 0)
-		return 0;
 
 	return qcom_dwmac_sgmii_phy_calibrate(phy);
 }
@@ -353,7 +337,6 @@ static int qcom_dwmac_sgmii_phy_probe(struct platform_device *pdev)
 	struct phy_provider *provider;
 	void __iomem *base;
 	struct phy *phy;
-	int ret;
 
 	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
 	if (!data)
@@ -378,11 +361,9 @@ static int qcom_dwmac_sgmii_phy_probe(struct platform_device *pdev)
 	if (IS_ERR(data->refclk))
 		return PTR_ERR(data->refclk);
 
-	ret = devm_regulator_bulk_get_const(dev, QCOM_SGMII_NUM_SUPPLIES,
-					    qcom_dwmac_sgmii_phy_vregs,
-					    &data->vregs);
-	if (ret)
-		return ret;
+	data->vdda_0p9 = devm_regulator_get(dev, "vdda-0p9");
+	if (IS_ERR(data->vdda_0p9))
+		return PTR_ERR(data->vdda_0p9);
 
 	provider = devm_of_phy_provider_register(dev, of_phy_simple_xlate);
 	if (IS_ERR(provider))

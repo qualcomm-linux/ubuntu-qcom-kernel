@@ -131,10 +131,7 @@ static const struct dmi_system_id upside_down_sensor_dmi_ids[] = {
 			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Dell Inc."),
 			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "XPS 13 9340"),
 		},
-		.driver_data = &(struct upside_down_match_info) {
-			.type = UPSIDE_DOWN_MATCH_HID,
-			.ids = { "OVTI02C1", NULL, },
-		},
+		.driver_data = "OVTI02C1",
 	},
 	{
 		.matches = {
@@ -151,10 +148,7 @@ static const struct dmi_system_id upside_down_sensor_dmi_ids[] = {
 			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Dell Inc."),
 			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "XPS 14 9440"),
 		},
-		.driver_data = &(struct upside_down_match_info) {
-			.type = UPSIDE_DOWN_MATCH_HID,
-			.ids = { "OVTI02C1", NULL, },
-		},
+		.driver_data = "OVTI02C1",
 	},
 	{
 		.matches = {
@@ -287,8 +281,8 @@ static int ipu_bridge_check_ivsc_dev(struct ipu_sensor *sensor,
 	if (adev) {
 		csi_dev = ipu_bridge_get_ivsc_csi_dev(adev);
 		if (!csi_dev) {
-			dev_err(ADEV_DEV(adev), "Failed to find MEI CSI dev\n");
 			acpi_dev_put(adev);
+			dev_err(ADEV_DEV(adev), "Failed to find MEI CSI dev\n");
 			return -ENODEV;
 		}
 

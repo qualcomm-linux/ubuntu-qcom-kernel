@@ -297,9 +297,9 @@ static int move_ptes(struct pagetable_move_control *pmc,
 		else {
 			if (need_clear_uffd_wp) {
 				if (pte_present(pte))
-					pte = pte_clear_uffd(pte);
+					pte = pte_clear_uffd_wp(pte);
 				else
-					pte = pte_swp_clear_uffd(pte);
+					pte = pte_swp_clear_uffd_wp(pte);
 			}
 			set_ptes(mm, new_addr, new_ptep, pte, nr_ptes);
 		}
@@ -878,6 +878,12 @@ again:
 	return pmc_progress(pmc);
 }
 
+/* Set vrm->delta to the difference in VMA size specified by user. */
+static void vrm_set_delta(struct vma_remap_struct *vrm)
+{
+	vrm->delta = abs_diff(vrm->old_len, vrm->new_len);
+}
+
 /* Determine what kind of remap this is - shrink, expand or no resize at all. */
 static enum mremap_type vrm_remap_type(struct vma_remap_struct *vrm)
 {
@@ -888,13 +894,6 @@ static enum mremap_type vrm_remap_type(struct vma_remap_struct *vrm)
 		return MREMAP_SHRINK;
 
 	return MREMAP_EXPAND;
-}
-
-/* Populate calculated fields. */
-static void vrm_populate_calculated(struct vma_remap_struct *vrm)
-{
-	vrm->delta = abs_diff(vrm->old_len, vrm->new_len);
-	vrm->remap_type = vrm_remap_type(vrm);
 }
 
 /*
@@ -1029,19 +1028,9 @@ static void vrm_stat_account(struct vma_remap_struct *vrm,
 		mm->locked_vm += pages;
 }
 
-static bool needs_pre_split(struct vma_remap_struct *vrm)
-{
-	/*
-	 * An MREMAP_DONTUNMAP of a mlock()'d VMA needs to unlock the
-	 * source VMA, so split in this case.
-	 */
-	return (vrm->flags & MREMAP_DONTUNMAP) &&
-		vma_test(vrm->vma, VMA_LOCKED_BIT);
-}
-
 /*
- * Perform checks and preparation before attempting to write a VMA prior to it
- * being moved.
+ * Perform checks before attempting to write a VMA prior to it being
+ * moved.
  */
 static unsigned long prep_move_vma(struct vma_remap_struct *vrm)
 {
@@ -1050,21 +1039,18 @@ static unsigned long prep_move_vma(struct vma_remap_struct *vrm)
 	unsigned long old_addr = vrm->addr;
 	unsigned long old_len = vrm->old_len;
 	vm_flags_t dummy = vma->vm_flags;
-	const bool split_before = vma->vm_start != old_addr;
-	const bool split_after = vma->vm_end != old_addr + old_len;
 
 	/*
 	 * We'd prefer to avoid failure later on in do_munmap:
 	 * which may split one vma into three before unmapping.
 	 */
-	if (current->mm->map_count + 2 + needs_pre_split(vrm) >
-	    sysctl_max_map_count)
+	if (current->mm->map_count >= sysctl_max_map_count - 3)
 		return -ENOMEM;
 
 	if (vma->vm_ops && vma->vm_ops->may_split) {
-		if (split_before)
+		if (vma->vm_start != old_addr)
 			err = vma->vm_ops->may_split(vma, old_addr);
-		if (!err && split_after)
+		if (!err && vma->vm_end != old_addr + old_len)
 			err = vma->vm_ops->may_split(vma, old_addr + old_len);
 		if (err)
 			return err;
@@ -1081,21 +1067,6 @@ static unsigned long prep_move_vma(struct vma_remap_struct *vrm)
 			  MADV_UNMERGEABLE, &dummy);
 	if (err)
 		return err;
-
-	/*
-	 * To account mlock()'d pages correctly in the MREMAP_DONTUNMAP
-	 * case perform any split ahead of time for an mlock()'d VMA.
-	 */
-	if (needs_pre_split(vrm)) {
-		VMA_ITERATOR(vmi, vma->vm_mm, old_addr);
-
-		if (split_before)
-			err = split_vma(&vmi, vma, old_addr, 1);
-		if (!err && split_after)
-			err = split_vma(&vmi, vma, old_addr + old_len, 0);
-		vrm->vmi_needs_invalidate = true;
-		return err;
-	}
 
 	return 0;
 }
@@ -1224,8 +1195,7 @@ static int copy_vma_and_data(struct vma_remap_struct *vrm,
 	PAGETABLE_MOVE(pmc, NULL, NULL, vrm->addr, vrm->new_addr, vrm->old_len);
 
 	new_vma = copy_vma(&vma, vrm->new_addr, vrm->new_len, new_pgoff,
-			   &pmc.need_rmap_locks,
-			   vrm->flags & MREMAP_DONTUNMAP);
+			   &pmc.need_rmap_locks);
 	if (!new_vma) {
 		vrm_uncharge(vrm);
 		*new_vma_ptr = NULL;
@@ -1257,20 +1227,6 @@ static int copy_vma_and_data(struct vma_remap_struct *vrm,
 		pmc_revert.need_rmap_locks = true;
 		move_page_tables(&pmc_revert);
 
-		/*
-		 * When copy_vma_and_data() returns, the new VMA will be
-		 * unmapped rather than the old one.
-		 *
-		 * When an accountable move is being performed, this unmapping
-		 * will not uncharge any expansion, so do that now.
-		 *
-		 * A move is accountable if the VMA is accountable and
-		 * MREMAP_DONTUNMAP is not specified, so only do so if the
-		 * latter is true.
-		 */
-		if (!(vrm->flags & MREMAP_DONTUNMAP))
-			vrm_uncharge(vrm);
-
 		vrm->vma = new_vma;
 		vrm->old_len = vrm->new_len;
 		vrm->addr = vrm->new_addr;
@@ -1278,7 +1234,7 @@ static int copy_vma_and_data(struct vma_remap_struct *vrm,
 		mremap_userfaultfd_prep(new_vma, vrm->uf);
 	}
 
-	fixup_hugetlb_reservations(vrm->vma);
+	fixup_hugetlb_reservations(vma);
 
 	*new_vma_ptr = new_vma;
 	return err;
@@ -1295,37 +1251,24 @@ static void dontunmap_complete(struct vma_remap_struct *vrm,
 {
 	unsigned long start = vrm->addr;
 	unsigned long end = vrm->addr + vrm->old_len;
-	struct vm_area_struct *vma = vrm->vma;
-	unsigned long old_start = vma->vm_start;
-	unsigned long old_end = vma->vm_end;
-
-	/* Self-merge is disallowed. */
-	VM_WARN_ON_ONCE(new_vma == vma);
+	unsigned long old_start = vrm->vma->vm_start;
+	unsigned long old_end = vrm->vma->vm_end;
 
 	/* We always clear VM_LOCKED[ONFAULT] on the old VMA. */
-	vm_flags_clear(vma, VM_LOCKED_MASK);
+	vm_flags_clear(vrm->vma, VM_LOCKED_MASK);
 
 	/*
 	 * anon_vma links of the old vma is no longer needed after its page
 	 * table has been moved.
 	 */
-	if (start == old_start && end == old_end) {
-		const pgoff_t pgoff_unfaulted = vma->vm_start >> PAGE_SHIFT;
+	if (new_vma != vrm->vma && start == old_start && end == old_end)
+		unlink_anon_vmas(vrm->vma);
 
-		unlink_anon_vmas(vma);
-		/*
-		 * The VMA is now unfaulted and it is an invariant that
-		 * unfaulted anonymous VMAs have page offset equal to
-		 * vma->vm_start >> PAGE_SHIFT.
-		 */
-		if (vma_is_anonymous(vma) && !vma->vm_file)
-			vma->vm_pgoff = pgoff_unfaulted;
-	}
+	/* Because we won't unmap we don't need to touch locked_vm. */
 }
 
 static unsigned long move_vma(struct vma_remap_struct *vrm)
 {
-	const bool is_dontunmap = vrm->flags & MREMAP_DONTUNMAP;
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *new_vma;
 	unsigned long hiwater_vm;
@@ -1366,10 +1309,10 @@ static unsigned long move_vma(struct vma_remap_struct *vrm)
 	 */
 	hiwater_vm = mm->hiwater_vm;
 
-	if (unlikely(is_dontunmap && !err))
-		dontunmap_complete(vrm, new_vma);
 	vrm_stat_account(vrm, vrm->new_len);
-	if (!is_dontunmap || err)
+	if (unlikely(!err && (vrm->flags & MREMAP_DONTUNMAP)))
+		dontunmap_complete(vrm, new_vma);
+	else
 		unmap_source_vma(vrm);
 
 	mm->hiwater_vm = hiwater_vm;
@@ -1455,7 +1398,6 @@ static unsigned long mremap_to(struct vma_remap_struct *vrm)
 
 		/* Set up for the move now shrink has been executed. */
 		vrm->old_len = vrm->new_len;
-		vrm_populate_calculated(vrm);
 	}
 
 	/* MREMAP_DONTUNMAP expands by old_len since old_len == new_len */
@@ -1728,7 +1670,8 @@ static int check_prep_vma(struct vma_remap_struct *vrm)
 	if (is_vm_hugetlb_page(vma) && !align_hugetlb(vrm))
 		return -EINVAL;
 
-	vrm_populate_calculated(vrm);
+	vrm_set_delta(vrm);
+	vrm->remap_type = vrm_remap_type(vrm);
 	/* For convenience, we set new_addr even if VMA won't move. */
 	if (!vrm_implies_new_addr(vrm))
 		vrm->new_addr = addr;
@@ -1874,8 +1817,7 @@ static unsigned long check_mremap_params(struct vma_remap_struct *vrm)
 	 * Check whether current map count plus 2 still leads us to 4 maps below
 	 * the threshold, otherwise return -ENOMEM here to be more safe.
 	 */
-	if (current->mm->map_count + 4 +
-	    !!(vrm->flags & MREMAP_DONTUNMAP) > sysctl_max_map_count)
+	if ((current->mm->map_count + 2) >= sysctl_max_map_count - 3)
 		return -ENOMEM;
 
 	return 0;

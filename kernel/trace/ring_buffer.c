@@ -352,11 +352,6 @@ struct buffer_data_read_page {
 	struct buffer_data_page	*data;	/* actual data, stored in this page */
 };
 
-static __always_inline unsigned int rb_read_page_capacity(struct buffer_data_read_page *rpage)
-{
-	return (PAGE_SIZE << rpage->order) - BUF_PAGE_HDR_SIZE;
-}
-
 /*
  * Note, the buffer_page list must be first. The buffer pages
  * are allocated in cache lines, which means that each buffer
@@ -411,12 +406,6 @@ static __always_inline unsigned int rb_page_commit(struct buffer_page *bpage)
 static __always_inline unsigned int rb_page_capacity(struct buffer_page *bpage)
 {
 	return (PAGE_SIZE << bpage->order) - BUF_PAGE_HDR_SIZE;
-}
-
-/* Size is determined by what has been committed */
-static __always_inline unsigned int rb_page_size(struct buffer_page *bpage)
-{
-	return rb_page_commit(bpage) & ~RB_MISSED_MASK;
 }
 
 static void free_buffer_page(struct buffer_page *bpage)
@@ -539,7 +528,7 @@ struct ring_buffer_per_cpu {
 	int				cpu;
 	atomic_t			record_disabled;
 	atomic_t			resize_disabled;
-	struct trace_buffer		*buffer;
+	struct trace_buffer	*buffer;
 	raw_spinlock_t			reader_lock;	/* serialize readers */
 	arch_spinlock_t			lock;
 	struct lock_class_key		lock_key;
@@ -577,6 +566,7 @@ struct ring_buffer_per_cpu {
 	/* pages removed since last reset */
 	unsigned long			pages_removed;
 
+	unsigned int			mapped;
 	unsigned int			user_mapped;	/* user space mapping */
 	struct mutex			mapping_lock;
 	struct buffer_page		**subbuf_ids;	/* ID to subbuf VA */
@@ -594,6 +584,7 @@ struct ring_buffer_per_cpu {
 
 struct trace_buffer {
 	unsigned			flags;
+	int				cpus;
 	atomic_t			record_disabled;
 	atomic_t			resizing;
 	cpumask_var_t			cpumask;
@@ -650,20 +641,6 @@ static __always_inline
 unsigned long rb_subbuf_start(struct trace_buffer *buffer, unsigned long addr)
 {
 	return addr & ~((unsigned long)(rb_subbuf_size(buffer) - 1));
-}
-
-static bool rb_is_static(struct ring_buffer_per_cpu *cpu_buffer)
-{
-	return cpu_buffer->user_mapped || cpu_buffer->ring_meta;
-}
-
-static unsigned long rb_static_max_pages(void)
-{
-	/*
-	 * Static ring buffers are using bpage::id and must account for the
-	 * reader page.
-	 */
-	return (1UL << 30) - 1;
 }
 
 struct ring_buffer_iter {
@@ -900,13 +877,14 @@ static void rb_wake_up_waiters(struct irq_work *work)
 		struct ring_buffer_per_cpu *cpu_buffer =
 			container_of(rbwork, struct ring_buffer_per_cpu, irq_work);
 
-		scoped_guard(raw_spinlock_irqsave, &cpu_buffer->reader_lock) {
-			rbwork->wakeup_full = false;
-			rbwork->full_waiters_pending = false;
+		/* Called from interrupt context */
+		raw_spin_lock(&cpu_buffer->reader_lock);
+		rbwork->wakeup_full = false;
+		rbwork->full_waiters_pending = false;
 
-			/* Waking up all waiters, they will reset the shortest full */
-			cpu_buffer->shortest_full = 0;
-		}
+		/* Waking up all waiters, they will reset the shortest full */
+		cpu_buffer->shortest_full = 0;
+		raw_spin_unlock(&cpu_buffer->reader_lock);
 
 		wake_up_all(&rbwork->full_waiters);
 	}
@@ -1856,22 +1834,13 @@ static bool rb_cpu_meta_valid(struct ring_buffer_cpu_meta *meta, int cpu,
 			      unsigned long *subbuf_mask)
 {
 	int subbuf_size = PAGE_SIZE;
+	struct buffer_data_page *subbuf;
 	unsigned long buffers_start;
 	unsigned long buffers_end;
 	int i;
 
 	if (!subbuf_mask)
 		return false;
-
-	if (meta->nr_subbufs != nr_pages + 1) {
-		pr_info("Ring buffer boot meta [%d] invalid nr_subbufs\n", cpu);
-		return false;
-	}
-
-	if (meta->subbuf_size != PAGE_SIZE) {
-		pr_info("Ring buffer boot meta [%d] invalid subbuf_size\n", cpu);
-		return false;
-	}
 
 	buffers_start = meta->first_buffer;
 	buffers_end = meta->first_buffer + (subbuf_size * meta->nr_subbufs);
@@ -1889,16 +1858,20 @@ static bool rb_cpu_meta_valid(struct ring_buffer_cpu_meta *meta, int cpu,
 		return false;
 	}
 
+	subbuf = rb_subbufs_from_meta(meta);
+
 	bitmap_clear(subbuf_mask, 0, meta->nr_subbufs);
 
-	/*
-	 * Ensure the meta::buffers array has correct data. The data in each subbufs
-	 * are checked later in rb_meta_validate_events().
-	 */
+	/* Is the meta buffers and the subbufs themselves have correct data? */
 	for (i = 0; i < meta->nr_subbufs; i++) {
 		if (meta->buffers[i] < 0 ||
 		    meta->buffers[i] >= meta->nr_subbufs) {
 			pr_info("Ring buffer boot meta [%d] array out of range\n", cpu);
+			return false;
+		}
+
+		if ((unsigned)local_read(&subbuf->commit) > subbuf_size) {
+			pr_info("Ring buffer boot meta [%d] buffer invalid commit\n", cpu);
 			return false;
 		}
 
@@ -1908,6 +1881,7 @@ static bool rb_cpu_meta_valid(struct ring_buffer_cpu_meta *meta, int cpu,
 		}
 
 		set_bit(meta->buffers[i], subbuf_mask);
+		subbuf = (void *)subbuf + subbuf_size;
 	}
 
 	return true;
@@ -1971,22 +1945,13 @@ static int rb_read_data_buffer(struct buffer_data_page *dpage, int tail, int cpu
 	return events;
 }
 
-static int rb_validate_buffer(struct buffer_data_page *dpage, int cpu,
-			      struct ring_buffer_cpu_meta *meta)
+static int rb_validate_buffer(struct buffer_data_page *dpage, int cpu)
 {
 	unsigned long long ts;
-	unsigned long tail;
 	u64 delta;
+	int tail;
 
-	/*
-	 * When a sub-buffer is recovered from a read, the commit value may
-	 * have RB_MISSED_* bits set, as these bits are reset on reuse.
-	 * Even after clearing these bits, a commit value greater than the
-	 * subbuf_size is considered invalid.
-	 */
-	tail = local_read(&dpage->commit) & ~RB_MISSED_MASK;
-	if (tail > meta->subbuf_size - BUF_PAGE_HDR_SIZE)
-		return -1;
+	tail = local_read(&dpage->commit);
 	return rb_read_data_buffer(dpage, tail, cpu, &ts, &delta);
 }
 
@@ -1997,7 +1962,6 @@ static void rb_meta_validate_events(struct ring_buffer_per_cpu *cpu_buffer)
 	struct buffer_page *head_page, *orig_head, *orig_reader;
 	unsigned long entry_bytes = 0;
 	unsigned long entries = 0;
-	int discarded = 0;
 	int ret;
 	u64 ts;
 	int i;
@@ -2009,19 +1973,14 @@ static void rb_meta_validate_events(struct ring_buffer_per_cpu *cpu_buffer)
 	orig_reader = cpu_buffer->reader_page;
 
 	/* Do the reader page first */
-	ret = rb_validate_buffer(orig_reader->page, cpu_buffer->cpu, meta);
+	ret = rb_validate_buffer(orig_reader->page, cpu_buffer->cpu);
 	if (ret < 0) {
-		pr_info("Ring buffer meta [%d] invalid reader page detected\n",
-			cpu_buffer->cpu);
-		discarded++;
-		/* Instead of discard whole ring buffer, discard only this sub-buffer. */
-		local_set(&orig_reader->entries, 0);
-		local_set(&orig_reader->page->commit, 0);
-	} else {
-		entries += ret;
-		entry_bytes += rb_page_size(orig_reader);
-		local_set(&orig_reader->entries, ret);
+		pr_info("Ring buffer reader page is invalid\n");
+		goto invalid;
 	}
+	entries += ret;
+	entry_bytes += local_read(&orig_reader->page->commit);
+	local_set(&orig_reader->entries, ret);
 
 	ts = head_page->page->time_stamp;
 
@@ -2049,7 +2008,7 @@ static void rb_meta_validate_events(struct ring_buffer_per_cpu *cpu_buffer)
 			break;
 
 		/* Stop rewind if the page is invalid. */
-		ret = rb_validate_buffer(head_page->page, cpu_buffer->cpu, meta);
+		ret = rb_validate_buffer(head_page->page, cpu_buffer->cpu);
 		if (ret < 0)
 			break;
 
@@ -2058,7 +2017,7 @@ static void rb_meta_validate_events(struct ring_buffer_per_cpu *cpu_buffer)
 		if (ret)
 			local_inc(&cpu_buffer->pages_touched);
 		entries += ret;
-		entry_bytes += rb_page_size(head_page);
+		entry_bytes += rb_page_commit(head_page);
 	}
 	if (i)
 		pr_info("Ring buffer [%d] rewound %d pages\n", cpu_buffer->cpu, i);
@@ -2128,24 +2087,21 @@ static void rb_meta_validate_events(struct ring_buffer_per_cpu *cpu_buffer)
 		if (head_page == orig_reader)
 			continue;
 
-		ret = rb_validate_buffer(head_page->page, cpu_buffer->cpu, meta);
+		ret = rb_validate_buffer(head_page->page, cpu_buffer->cpu);
 		if (ret < 0) {
-			if (!discarded)
-				pr_info("Ring buffer meta [%d] invalid buffer page detected\n",
-					cpu_buffer->cpu);
-			discarded++;
-			/* Instead of discard whole ring buffer, discard only this sub-buffer. */
-			local_set(&head_page->entries, 0);
-			local_set(&head_page->page->commit, 0);
-		} else {
-			/* If the buffer has content, update pages_touched */
-			if (ret)
-				local_inc(&cpu_buffer->pages_touched);
-
-			entries += ret;
-			entry_bytes += rb_page_size(head_page);
-			local_set(&head_page->entries, ret);
+			pr_info("Ring buffer meta [%d] invalid buffer page\n",
+				cpu_buffer->cpu);
+			goto invalid;
 		}
+
+		/* If the buffer has content, update pages_touched */
+		if (ret)
+			local_inc(&cpu_buffer->pages_touched);
+
+		entries += ret;
+		entry_bytes += local_read(&head_page->page->commit);
+		local_set(&head_page->entries, ret);
+
 		if (head_page == cpu_buffer->commit_page)
 			break;
 	}
@@ -2159,10 +2115,7 @@ static void rb_meta_validate_events(struct ring_buffer_per_cpu *cpu_buffer)
 	local_set(&cpu_buffer->entries, entries);
 	local_set(&cpu_buffer->entries_bytes, entry_bytes);
 
-	pr_info("Ring buffer meta [%d] is from previous boot!", cpu_buffer->cpu);
-	if (discarded)
-		pr_cont(" (%d pages discarded)", discarded);
-	pr_cont("\n");
+	pr_info("Ring buffer meta [%d] is from previous boot!\n", cpu_buffer->cpu);
 	return;
 
  invalid:
@@ -2307,9 +2260,6 @@ int ring_buffer_meta_seq_init(struct file *file, struct trace_buffer *buffer, in
 	struct seq_file *m;
 	int ret;
 
-	if (!cpumask_test_cpu(cpu, buffer->cpumask))
-		return -ENODEV;
-
 	ret = seq_open(file, &rb_meta_seq_ops);
 	if (ret)
 		return ret;
@@ -2339,28 +2289,21 @@ static int __rb_allocate_pages(struct ring_buffer_per_cpu *cpu_buffer,
 		long nr_pages, struct list_head *pages)
 {
 	struct trace_buffer *buffer = cpu_buffer->buffer;
-	unsigned int subbuf_order = buffer->subbuf_order;
 	struct ring_buffer_cpu_meta *meta = NULL;
 	struct buffer_page *bpage, *tmp;
-	bool user_thread = false;
+	bool user_thread = current->mm != NULL;
 	long i;
 
-	if (buffer->range_addr_start) {
-		meta = rb_range_meta(buffer, nr_pages, cpu_buffer->cpu);
-	} else {
-		/*
-		 * Check if the available memory is there first.
-		 * Note, si_mem_available() only gives us a rough estimate of available
-		 * memory. It may not be accurate. But we don't care, we just want
-		 * to prevent doing any allocation when it is obvious that it is
-		 * not going to succeed.
-		 */
-		i = si_mem_available();
-		if (i < (nr_pages << subbuf_order))
-			return -ENOMEM;
-
-		user_thread = current->mm != NULL;
-	}
+	/*
+	 * Check if the available memory is there first.
+	 * Note, si_mem_available() only gives us a rough estimate of available
+	 * memory. It may not be accurate. But we don't care, we just want
+	 * to prevent doing any allocation when it is obvious that it is
+	 * not going to succeed.
+	 */
+	i = si_mem_available();
+	if (i < nr_pages)
+		return -ENOMEM;
 
 	/*
 	 * If a user thread allocates too much, and si_mem_available()
@@ -2373,6 +2316,9 @@ static int __rb_allocate_pages(struct ring_buffer_per_cpu *cpu_buffer,
 	 */
 	if (user_thread)
 		set_current_oom_origin();
+
+	if (buffer->range_addr_start)
+		meta = rb_range_meta(buffer, nr_pages, cpu_buffer->cpu);
 
 	for (i = 0; i < nr_pages; i++) {
 
@@ -2399,11 +2345,12 @@ static int __rb_allocate_pages(struct ring_buffer_per_cpu *cpu_buffer,
 			bpage->range = 1;
 			bpage->id = i + 1;
 		} else {
-			bpage->page = alloc_cpu_data(cpu_buffer->cpu, subbuf_order);
+			bpage->page = alloc_cpu_data(cpu_buffer->cpu,
+						     cpu_buffer->buffer->subbuf_order);
 			if (!bpage->page)
 				goto free_pages;
 		}
-		bpage->order = subbuf_order;
+		bpage->order = cpu_buffer->buffer->subbuf_order;
 
 		if (user_thread && fatal_signal_pending(current))
 			goto free_pages;
@@ -2487,6 +2434,7 @@ rb_allocate_cpu_buffer(struct trace_buffer *buffer, long nr_pages, int cpu)
 		 * Range mapped buffers have the same restrictions as memory
 		 * mapped ones do.
 		 */
+		cpu_buffer->mapped = 1;
 		cpu_buffer->ring_meta = rb_range_meta(buffer, nr_pages, cpu);
 		bpage->page = rb_range_buffer(cpu_buffer, 0);
 		if (!bpage->page)
@@ -2617,6 +2565,7 @@ static struct trace_buffer *alloc_buffer(unsigned long size, unsigned flags,
 	init_irq_work(&buffer->irq_work.work, rb_wake_up_waiters);
 	init_waitqueue_head(&buffer->irq_work.waiters);
 
+	buffer->cpus = nr_cpu_ids;
 
 	bsize = sizeof(void *) * nr_cpu_ids;
 	buffer->buffers = kzalloc(ALIGN(bsize, cache_line_size()),
@@ -2645,8 +2594,6 @@ static struct trace_buffer *alloc_buffer(unsigned long size, unsigned flags,
 		size = end - buffers_start;
 		size = size / nr_cpu_ids;
 
-		if (size < sizeof(struct ring_buffer_cpu_meta))
-			goto fail_free_buffers;
 		/*
 		 * The number of sub-buffers (nr_pages) is determined by the
 		 * total size allocated minus the meta data size.
@@ -2656,10 +2603,6 @@ static struct trace_buffer *alloc_buffer(unsigned long size, unsigned flags,
 		 */
 		nr_pages = (size - sizeof(struct ring_buffer_cpu_meta)) /
 			(subbuf_size + sizeof(int));
-
-		if (nr_pages > rb_static_max_pages())
-			goto fail_free_buffers;
-
 		/* Need at least two pages plus the reader page */
 		if (nr_pages < 3)
 			goto fail_free_buffers;
@@ -3359,6 +3302,12 @@ rb_iter_head_event(struct ring_buffer_iter *iter)
 	return NULL;
 }
 
+/* Size is determined by what has been committed */
+static __always_inline unsigned rb_page_size(struct buffer_page *bpage)
+{
+	return rb_page_commit(bpage) & ~RB_MISSED_MASK;
+}
+
 static __always_inline unsigned
 rb_commit_index(struct ring_buffer_per_cpu *cpu_buffer)
 {
@@ -3398,8 +3347,10 @@ static void rb_inc_iter(struct ring_buffer_iter *iter)
 /* Return the index into the sub-buffers for a given sub-buffer */
 static int rb_meta_subbuf_idx(struct ring_buffer_cpu_meta *meta, void *subbuf)
 {
-	void *subbuf_array = rb_subbufs_from_meta(meta);
+	void *subbuf_array;
 
+	subbuf_array = (void *)meta + sizeof(int) * meta->nr_subbufs;
+	subbuf_array = (void *)ALIGN((unsigned long)subbuf_array, meta->subbuf_size);
 	return (subbuf - subbuf_array) / meta->subbuf_size;
 }
 
@@ -5545,7 +5496,6 @@ rb_update_iter_read_stamp(struct ring_buffer_iter *iter,
 static struct buffer_page *
 rb_get_reader_page(struct ring_buffer_per_cpu *cpu_buffer)
 {
-	int max_loops = cpu_buffer->ring_meta ? cpu_buffer->nr_pages : 3;
 	struct buffer_page *reader = NULL;
 	unsigned long overwrite;
 	unsigned long flags;
@@ -5558,14 +5508,11 @@ rb_get_reader_page(struct ring_buffer_per_cpu *cpu_buffer)
  again:
 	/*
 	 * This should normally only loop twice. But because the
-	 * start of the reader inserts an empty page, it causes a
-	 * case where we will loop three times. There should be no
-	 * reason to loop four times unless the ring buffer is a
-	 * recovered persistent ring buffer. For persistent ring buffers,
-	 * invalid pages are reset during recovery, so there may be more
-	 * than 3 contiguous pages can be empty, but less than nr_pages.
+	 * start of the reader inserts an empty page, it causes
+	 * a case where we will loop three times. There should be no
+	 * reason to loop four times (that I know of).
 	 */
-	if (RB_WARN_ON(cpu_buffer, ++nr_loops > max_loops)) {
+	if (RB_WARN_ON(cpu_buffer, ++nr_loops > 3)) {
 		reader = NULL;
 		goto out;
 	}
@@ -5855,14 +5802,12 @@ rb_iter_peek(struct ring_buffer_iter *iter, u64 *ts)
 	struct ring_buffer_per_cpu *cpu_buffer;
 	struct ring_buffer_event *event;
 	int nr_loops = 0;
-	int max_loops;
 
 	if (ts)
 		*ts = 0;
 
 	cpu_buffer = iter->cpu_buffer;
 	buffer = cpu_buffer->buffer;
-	max_loops = cpu_buffer->ring_meta ? cpu_buffer->nr_pages : 3;
 
 	/*
 	 * Check if someone performed a consuming read to the buffer
@@ -5885,7 +5830,7 @@ rb_iter_peek(struct ring_buffer_iter *iter, u64 *ts)
 	 * the ring buffer with an active write as the consumer is.
 	 * Do not warn if the three failures is reached.
 	 */
-	if (++nr_loops > max_loops)
+	if (++nr_loops > 3)
 		return NULL;
 
 	if (rb_per_cpu_empty(cpu_buffer))
@@ -6331,11 +6276,12 @@ rb_reset_cpu(struct ring_buffer_per_cpu *cpu_buffer)
 	rb_head_page_activate(cpu_buffer);
 	cpu_buffer->pages_removed = 0;
 
-	rb_update_meta_page(cpu_buffer);
-	if (cpu_buffer->ring_meta) {
-		struct ring_buffer_cpu_meta *meta = cpu_buffer->ring_meta;
-
-		meta->commit_buffer = meta->head_buffer;
+	if (cpu_buffer->mapped) {
+		rb_update_meta_page(cpu_buffer);
+		if (cpu_buffer->ring_meta) {
+			struct ring_buffer_cpu_meta *meta = cpu_buffer->ring_meta;
+			meta->commit_buffer = meta->head_buffer;
+		}
 	}
 }
 
@@ -6544,8 +6490,8 @@ int ring_buffer_swap_cpu(struct trace_buffer *buffer_a,
 	cpu_buffer_a = buffer_a->buffers[cpu];
 	cpu_buffer_b = buffer_b->buffers[cpu];
 
-	/* It's up to the callers to not try to swap static buffers */
-	if (WARN_ON_ONCE(rb_is_static(cpu_buffer_a) || rb_is_static(cpu_buffer_b)))
+	/* It's up to the callers to not try to swap mapped buffers */
+	if (WARN_ON_ONCE(cpu_buffer_a->mapped || cpu_buffer_b->mapped))
 		return -EBUSY;
 
 	/* At least make sure the two buffers are somewhat the same */
@@ -6611,78 +6557,56 @@ EXPORT_SYMBOL_GPL(ring_buffer_swap_cpu);
  * ring_buffer_alloc_read_page - allocate a page to read from buffer
  * @buffer: the buffer to allocate for.
  * @cpu: the cpu buffer to allocate.
- * @rpage: pointer to pass in an already allocated page (can be NULL)
- *         and returns the allocated page.
  *
- * This function is used in conjunction with ring_buffer_read_page().
+ * This function is used in conjunction with ring_buffer_read_page.
  * When reading a full page from the ring buffer, these functions
  * can be used to speed up the process. The calling function should
  * allocate a few pages first with this function. Then when it
  * needs to get pages from the ring buffer, it passes the result
- * of this function into ring_buffer_read_page(), which will swap
+ * of this function into ring_buffer_read_page, which will swap
  * the page that was allocated, with the read page of the buffer.
  *
- * If @rpage is provided, and it has a different order than the current
- * subbuffer order, its payload will be freed and re-allocated. If it
- * already matches the order, it is simply returned.
- *
  * Returns:
- *  0 on success, < 0 on error
+ *  The page allocated, or ERR_PTR
  */
-int ring_buffer_alloc_read_page(struct trace_buffer *buffer, int cpu,
-				struct buffer_data_read_page **rpage)
+struct buffer_data_read_page *
+ring_buffer_alloc_read_page(struct trace_buffer *buffer, int cpu)
 {
 	struct ring_buffer_per_cpu *cpu_buffer;
+	struct buffer_data_read_page *bpage = NULL;
 	unsigned long flags;
-	unsigned int order;
 
 	if (!cpumask_test_cpu(cpu, buffer->cpumask))
-		return -ENODEV;
+		return ERR_PTR(-ENODEV);
 
-	if (!rpage)
-		return -EINVAL;
+	bpage = kzalloc_obj(*bpage);
+	if (!bpage)
+		return ERR_PTR(-ENOMEM);
 
-	order = READ_ONCE(buffer->subbuf_order);
-
-	if (*rpage) {
-		if ((*rpage)->order == order)
-			return 0;
-
-		/* We can reuse rpage, but we discard the payload */
-		free_pages((unsigned long)(*rpage)->data, (*rpage)->order);
-		(*rpage)->data = NULL;
-	} else {
-		*rpage = kzalloc_obj(**rpage);
-		if (!*rpage)
-			return -ENOMEM;
-	}
-
-	(*rpage)->order = order;
+	bpage->order = buffer->subbuf_order;
 	cpu_buffer = buffer->buffers[cpu];
-
 	local_irq_save(flags);
 	arch_spin_lock(&cpu_buffer->lock);
 
 	if (cpu_buffer->free_page.data) {
-		**rpage = cpu_buffer->free_page;
+		*bpage = cpu_buffer->free_page;
 		cpu_buffer->free_page.data = NULL;
 	}
 
 	arch_spin_unlock(&cpu_buffer->lock);
 	local_irq_restore(flags);
 
-	if ((*rpage)->data) {
-		rb_init_page((*rpage)->data);
+	if (bpage->data) {
+		rb_init_page(bpage->data);
 	} else {
-		(*rpage)->data = alloc_cpu_data(cpu, (*rpage)->order);
-		if (!(*rpage)->data) {
-			kfree(*rpage);
-			*rpage = NULL;
-			return -ENOMEM;
+		bpage->data = alloc_cpu_data(cpu, bpage->order);
+		if (!bpage->data) {
+			kfree(bpage);
+			return ERR_PTR(-ENOMEM);
 		}
 	}
 
-	return 0;
+	return bpage;
 }
 EXPORT_SYMBOL_GPL(ring_buffer_alloc_read_page);
 
@@ -6690,29 +6614,20 @@ EXPORT_SYMBOL_GPL(ring_buffer_alloc_read_page);
  * ring_buffer_free_read_page - free an allocated read page
  * @buffer: the buffer the page was allocate for
  * @cpu: the cpu buffer the page came from
- * @rpage: the buffer_data_read_page to free
+ * @data_page: the page to free
  *
  * Free a page allocated from ring_buffer_alloc_read_page.
  */
 void ring_buffer_free_read_page(struct trace_buffer *buffer, int cpu,
-				struct buffer_data_read_page *rpage)
+				struct buffer_data_read_page *data_page)
 {
 	struct ring_buffer_per_cpu *cpu_buffer;
-	struct buffer_data_page *dpage;
+	struct buffer_data_page *bpage = data_page->data;
+	struct page *page = virt_to_page(bpage);
 	unsigned long flags;
-	struct page *page;
 
 	if (!buffer || !buffer->buffers || !buffer->buffers[cpu])
 		return;
-
-	if (!rpage)
-		return;
-
-	dpage = rpage->data;
-	if (!dpage)
-		goto out;
-
-	page = virt_to_page(dpage);
 
 	cpu_buffer = buffer->buffers[cpu];
 
@@ -6721,23 +6636,23 @@ void ring_buffer_free_read_page(struct trace_buffer *buffer, int cpu,
 	 * is different from the subbuffer order of the buffer -
 	 * we can't reuse it
 	 */
-	if (page_ref_count(page) > 1 || rpage->order != READ_ONCE(buffer->subbuf_order))
+	if (page_ref_count(page) > 1 || data_page->order != buffer->subbuf_order)
 		goto out;
 
 	local_irq_save(flags);
 	arch_spin_lock(&cpu_buffer->lock);
 
 	if (!cpu_buffer->free_page.data) {
-		cpu_buffer->free_page = *rpage;
-		dpage = NULL;
+		cpu_buffer->free_page = *data_page;
+		bpage = NULL;
 	}
 
 	arch_spin_unlock(&cpu_buffer->lock);
 	local_irq_restore(flags);
 
  out:
-	free_pages((unsigned long)dpage, rpage->order);
-	kfree(rpage);
+	free_pages((unsigned long)bpage, data_page->order);
+	kfree(data_page);
 }
 EXPORT_SYMBOL_GPL(ring_buffer_free_read_page);
 
@@ -6808,9 +6723,10 @@ int ring_buffer_read_page(struct trace_buffer *buffer,
 	if (!bpage)
 		return -1;
 
-	len = min_t(size_t, len, rb_read_page_capacity(data_page));
-
 	guard(raw_spinlock_irqsave)(&cpu_buffer->reader_lock);
+
+	if (data_page->order != cpu_buffer->reader_page->order)
+		return -1;
 
 	reader = rb_get_reader_page(cpu_buffer);
 	if (!reader)
@@ -6825,18 +6741,16 @@ int ring_buffer_read_page(struct trace_buffer *buffer,
 	/* Check if any events were dropped */
 	missed_events = cpu_buffer->lost_events;
 
-	 /*
-	  * It is not possible to swap the reader page if:
-	  *   - It has been partially read
-	  *   - len is not big enough to read it entirely
-	  *   - A writer is still on it
-	  *   - The ring buffer is static
-	  *   - The order doesn't match
-	  */
+	/*
+	 * If this page has been partially read or
+	 * if len is not big enough to read the rest of the page or
+	 * a writer is still on the page, then
+	 * we must copy the data from the page to the buffer.
+	 * Otherwise, we can simply swap the page with the one passed in.
+	 */
 	if (read || (len < (size - read)) ||
 	    cpu_buffer->reader_page == cpu_buffer->commit_page ||
-	    rb_is_static(cpu_buffer) ||
-	    data_page->order != reader->order) {
+	    cpu_buffer->mapped) {
 		struct buffer_data_page *rpage = cpu_buffer->reader_page->page;
 		unsigned int rpos = read;
 		unsigned int pos = 0;
@@ -6928,7 +6842,7 @@ int ring_buffer_read_page(struct trace_buffer *buffer,
 		/* If there is room at the end of the page to save the
 		 * missed events, then record it there.
 		 */
-		if (rb_read_page_capacity(data_page) - size >= sizeof(missed_events)) {
+		if (rb_page_capacity(reader) - size >= sizeof(missed_events)) {
 			memcpy(&bpage->data[size], &missed_events,
 			       sizeof(missed_events));
 			commit |= RB_MISSED_STORED;
@@ -6940,8 +6854,8 @@ int ring_buffer_read_page(struct trace_buffer *buffer,
 	/*
 	 * This page may be off to user land. Zero it out here.
 	 */
-	if (size < rb_read_page_capacity(data_page))
-		memset(&bpage->data[size], 0, rb_read_page_capacity(data_page) - size);
+	if (size < rb_page_capacity(reader))
+		memset(&bpage->data[size], 0, rb_page_capacity(reader) - size);
 
 	return read;
 }
@@ -6958,18 +6872,6 @@ void *ring_buffer_read_page_data(struct buffer_data_read_page *page)
 	return page->data;
 }
 EXPORT_SYMBOL_GPL(ring_buffer_read_page_data);
-
-/**
- * ring_buffer_read_page_size - get size of the read page.
- * @rpage:  the page to get the size from
- *
- * Returns size of the page in bytes.
- */
-unsigned int ring_buffer_read_page_size(struct buffer_data_read_page *rpage)
-{
-	return rpage ? PAGE_SIZE << rpage->order : 0;
-}
-EXPORT_SYMBOL_GPL(ring_buffer_read_page_size);
 
 /**
  * ring_buffer_subbuf_size_get - get size of the sub buffer.
@@ -7042,8 +6944,6 @@ int ring_buffer_subbuf_order_set(struct trace_buffer *buffer, int order)
 	if (psize > RB_WRITE_MASK + 1)
 		return -EINVAL;
 
-	guard(cpus_read_lock)();
-
 	/* prevent another thread from changing buffer sizes */
 	guard(mutex)(&buffer->mutex);
 
@@ -7053,20 +6953,12 @@ int ring_buffer_subbuf_order_set(struct trace_buffer *buffer, int order)
 
 	old_capacity = rb_subbuf_capacity(buffer);
 
-	/* The mmap fast path reads subbuf_order without buffer->mutex. */
-	for_each_buffer_cpu(buffer, cpu) {
-		if (!cpumask_test_cpu(cpu, buffer->cpumask))
-			continue;
-		if (atomic_read(&buffer->buffers[cpu]->resize_disabled))
-			return -EBUSY;
-	}
-
 	atomic_inc(&buffer->record_disabled);
 
 	/* Make sure all commits have finished */
 	synchronize_rcu();
 
-	WRITE_ONCE(buffer->subbuf_order, order);
+	buffer->subbuf_order = order;
 
 	/* Make sure all new buffers are allocated, before deleting the old ones */
 	for_each_buffer_cpu(buffer, cpu) {
@@ -7170,7 +7062,7 @@ int ring_buffer_subbuf_order_set(struct trace_buffer *buffer, int order)
 	return 0;
 
 error:
-	WRITE_ONCE(buffer->subbuf_order, old_order);
+	buffer->subbuf_order = old_order;
 
 	atomic_dec(&buffer->record_disabled);
 
@@ -7290,7 +7182,11 @@ static int __rb_inc_dec_mapped(struct ring_buffer_per_cpu *cpu_buffer,
 
 	lockdep_assert_held(&cpu_buffer->mapping_lock);
 
-	if (inc && cpu_buffer->user_mapped == UINT_MAX)
+	/* mapped is always greater or equal to user_mapped */
+	if (WARN_ON(cpu_buffer->mapped < cpu_buffer->user_mapped))
+		return -EINVAL;
+
+	if (inc && cpu_buffer->mapped == UINT_MAX)
 		return -EBUSY;
 
 	if (WARN_ON(!inc && cpu_buffer->user_mapped == 0))
@@ -7299,10 +7195,13 @@ static int __rb_inc_dec_mapped(struct ring_buffer_per_cpu *cpu_buffer,
 	mutex_lock(&cpu_buffer->buffer->mutex);
 	raw_spin_lock_irqsave(&cpu_buffer->reader_lock, flags);
 
-	if (inc)
+	if (inc) {
 		cpu_buffer->user_mapped++;
-	else
+		cpu_buffer->mapped++;
+	} else {
 		cpu_buffer->user_mapped--;
+		cpu_buffer->mapped--;
+	}
 
 	raw_spin_unlock_irqrestore(&cpu_buffer->reader_lock, flags);
 	mutex_unlock(&cpu_buffer->buffer->mutex);
@@ -7448,9 +7347,6 @@ int ring_buffer_map(struct trace_buffer *buffer, int cpu,
 	/* prevent another thread from changing buffer/sub-buffer sizes */
 	guard(mutex)(&buffer->mutex);
 
-	if (cpu_buffer->nr_pages > rb_static_max_pages())
-		return -E2BIG;
-
 	err = rb_alloc_meta_page(cpu_buffer);
 	if (err)
 		return err;
@@ -7477,6 +7373,7 @@ int ring_buffer_map(struct trace_buffer *buffer, int cpu,
 	if (!err) {
 		raw_spin_lock_irqsave(&cpu_buffer->reader_lock, flags);
 		/* This is the first time it is mapped by user */
+		cpu_buffer->mapped++;
 		cpu_buffer->user_mapped = 1;
 		raw_spin_unlock_irqrestore(&cpu_buffer->reader_lock, flags);
 	} else {
@@ -7533,6 +7430,8 @@ int ring_buffer_unmap(struct trace_buffer *buffer, int cpu)
 	raw_spin_lock_irqsave(&cpu_buffer->reader_lock, flags);
 
 	/* This is the last user space mapping */
+	if (!WARN_ON_ONCE(cpu_buffer->mapped < cpu_buffer->user_mapped))
+		cpu_buffer->mapped--;
 	cpu_buffer->user_mapped = 0;
 
 	raw_spin_unlock_irqrestore(&cpu_buffer->reader_lock, flags);
@@ -7576,8 +7475,12 @@ consume:
 		goto out;
 	}
 
+	/* Did the reader catch up with the writer? */
+	if (cpu_buffer->reader_page == cpu_buffer->commit_page)
+		goto out;
+
 	reader = rb_get_reader_page(cpu_buffer);
-	if (!reader)
+	if (WARN_ON(!reader))
 		goto out;
 
 	/* Check if any events were dropped */

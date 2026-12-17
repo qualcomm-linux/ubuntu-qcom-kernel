@@ -185,7 +185,6 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		orientation-gpios = <&tlmm 140 GPIO_ACTIVE_HIGH>;
-		qcom,battmgr-interfaces = "ac", "usb";
 
 		connector@0 {
 			compatible = "usb-c-connector";
@@ -223,18 +222,6 @@
 				};
 			};
 		};
-	};
-
-	vdd_micro_usb_vbus: regulator-micro-usb-vbus {
-		compatible = "regulator-fixed";
-		regulator-name = "MICRO_USB_VBUS";
-		gpio = <&tlmm 63 GPIO_ACTIVE_HIGH>;
-		regulator-min-microvolt = <5000000>;
-		regulator-max-microvolt = <5000000>;
-		regulator-boot-on;
-		enable-active-high;
-		pinctrl-0 = <&usb2_vbus_supply>;
-		pinctrl-names = "default";
 	};
 
 	vph_pwr: regulator-vph-pwr {
@@ -282,40 +269,6 @@
 		};
 	};
 
-	vreg_pcie0_1p05: regulator-pcie0-1p05v {
-		compatible = "regulator-fixed";
-		regulator-name = "PCIE0_1.05V";
-		gpio = <&pm7250b_gpios 4 GPIO_ACTIVE_HIGH>;
-		regulator-min-microvolt = <1050000>;
-		regulator-max-microvolt = <1050000>;
-		enable-active-high;
-		pinctrl-0 = <&upd_pwr_en2_state>;
-		pinctrl-names = "default";
-	};
-
-	vreg_pcie0_3p3: regulator-pcie0-3p3v-dual {
-		compatible = "regulator-fixed";
-		regulator-name = "PCIE0_3.3V_Dual";
-		gpio = <&pm7250b_gpios 1 GPIO_ACTIVE_HIGH>;
-		regulator-min-microvolt = <3300000>;
-		regulator-max-microvolt = <3300000>;
-		enable-active-high;
-		pinctrl-0 = <&upd_pwr_en1_state>;
-		pinctrl-names = "default";
-	};
-
-	upd_rest_vreg: upd_rest_vreg {
-		compatible = "regulator-fixed";
-		regulator-name = "upd_rest_vreg";
-		gpio = <&pm8350c_gpios 4 0>;
-		regulator-min-microvolt = <3300000>;
-		regulator-max-microvolt = <3300000>;
-		enable-active-high;
-		regulator-always-on;
-		pinctrl-0 = <&upd_hub_rst_state>;
-		pinctrl-names = "default";
-	};
-
 	vdd_ntn_0p9: regulator-vdd-ntn-0p9 {
 		compatible = "regulator-fixed";
 		regulator-name = "VDD_NTN_0P9";
@@ -338,31 +291,6 @@
 		pinctrl-0 = <&ntn_1p8_en>;
 		pinctrl-names = "default";
 		regulator-enable-ramp-delay = <10000>;
-	};
-
-	usb2-connector {
-		compatible = "gpio-usb-b-connector", "usb-b-connector";
-		label = "micro-USB";
-		type = "micro";
-		id-gpios = <&tlmm 61 GPIO_ACTIVE_HIGH>;
-		vbus-gpios = <&pm7325_gpios 9 GPIO_ACTIVE_HIGH>;
-		vbus-supply = <&vdd_micro_usb_vbus>;
-		pinctrl-0 = <&usb2_id_detect>,
-			    <&usb2_vbus_det>;
-		pinctrl-names = "default";
-
-		ports {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			port@0 {
-				reg = <0>;
-
-				usb2_connector_ep: endpoint {
-					remote-endpoint = <&usb2_controller_ep>;
-				};
-			};
-		};
 	};
 
 	wcn6750-pmu {
@@ -828,72 +756,6 @@
 			};
 		};
 	};
-
-	i2c-mux@71 {
-		compatible = "nxp,pca9847";
-		#address-cells = <1>;
-		#size-cells = <0>;
-		reg = <0x71>;
-
-		i2c@1 {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			reg = <1>;
-
-			usb-hub@2d {
-				compatible = "smsc,usb4604";
-				reg = <0x2d>;
-			};
-		};
-
-		i2c@2 {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			reg = <2>;
-
-			usb-hub@2d {
-				compatible = "smsc,usb4604";
-				reg = <0x2d>;
-			};
-		};
-
-		i2c@3 {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			reg = <3>;
-		};
-
-		i2c@4 {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			reg = <4>;
-		};
-
-		i2c@5 {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			reg = <5>;
-		};
-
-		i2c@6 {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			reg = <6>;
-		};
-
-		i2c@7 {
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			reg = <7>;
-		};
-	};
 };
 
 &lpass_va_macro {
@@ -953,15 +815,15 @@
 	pinctrl-0 = <&pcie1_reset_n>, <&pcie1_wake_n>, <&pcie1_clkreq_n>;
 	pinctrl-names = "default";
 
-	iommu-map = <0x0 &apps_smmu 0x1c80 0x0 0x1>,
-		    <0x100 &apps_smmu 0x1c81 0x0 0x1>,
-		    <0x208 &apps_smmu 0x1c84 0x0 0x1>,
-		    <0x210 &apps_smmu 0x1c85 0x0 0x1>,
-		    <0x218 &apps_smmu 0x1c86 0x0 0x1>,
-		    <0x300 &apps_smmu 0x1c87 0x0 0x1>,
-		    <0x400 &apps_smmu 0x1c88 0x0 0x1>,
-		    <0x500 &apps_smmu 0x1c89 0x0 0x1>,
-		    <0x501 &apps_smmu 0x1c90 0x0 0x1>;
+	iommu-map = <0x0 &apps_smmu 0x1c80 0x1>,
+		    <0x100 &apps_smmu 0x1c81 0x1>,
+		    <0x208 &apps_smmu 0x1c84 0x1>,
+		    <0x210 &apps_smmu 0x1c85 0x1>,
+		    <0x218 &apps_smmu 0x1c86 0x1>,
+		    <0x300 &apps_smmu 0x1c87 0x1>,
+		    <0x400 &apps_smmu 0x1c88 0x1>,
+		    <0x500 &apps_smmu 0x1c89 0x1>,
+		    <0x501 &apps_smmu 0x1c90 0x1>;
 
 	status = "okay";
 };
@@ -998,8 +860,6 @@
 		pinctrl-0 = <&tc9563_resx_n>;
 		pinctrl-names = "default";
 
-		aspm-no-l1ss;
-
 		pcie1_switch0_dsp1: pcie@1,0 {
 			reg = <0x20800 0x0 0x0 0x0 0x0>;
 			#address-cells = <3>;
@@ -1010,7 +870,7 @@
 			bus-range = <0x3 0xff>;
 		};
 
-		pcie1_switch0_dsp2: pcie@2,0 {
+		pcie@2,0 {
 			reg = <0x21000 0x0 0x0 0x0 0x0>;
 			#address-cells = <3>;
 			#size-cells = <2>;
@@ -1018,44 +878,9 @@
 			device_type = "pci";
 			ranges;
 			bus-range = <0x4 0xff>;
-
-			/* Renesas μPD720201 PCIe USB3.0 Host Controller */
-			usb-controller@0,0 {
-				compatible = "pci1912,0014";
-				reg = <0x40000 0x0 0x0 0x0 0x0>;
-
-				avdd33-supply = <&upd_rest_vreg>;
-				vdd10-supply = <&vreg_pcie0_1p05>;
-				vdd33-supply = <&vreg_pcie0_3p3>;
-
-				#address-cells = <1>;
-				#size-cells = <0>;
-
-				/* Genesys Logic GL3590 USB Hub Controller */
-				gl3590_2_0: hub@1 {
-					compatible = "usb5e3,610";
-
-					reg = <1>;
-
-					reset-gpios = <&tlmm 162 GPIO_ACTIVE_HIGH>;
-
-					pinctrl-0 = <&usb_hub_reset_state>;
-					pinctrl-names = "default";
-
-					peer-hub = <&gl3590_3_0>;
-				};
-
-				gl3590_3_0: hub@2 {
-					compatible = "usb5e3,625";
-
-					reg = <2>;
-
-					peer-hub = <&gl3590_2_0>;
-				};
-			};
 		};
 
-		pcie1_switch0_dsp3: pcie@3,0 {
+		pcie@3,0 {
 			reg = <0x21800 0x0 0x0 0x0 0x0>;
 			#address-cells = <3>;
 			#size-cells = <2>;
@@ -1089,14 +914,6 @@
 		power-source = <1>;
 		bias-pull-up;
 		input-enable;
-	};
-
-	usb2_vbus_det: usb2-vbus-det-state {
-		pins = "gpio9";
-		function = "normal";
-		bias-pull-down;
-		input-enable;
-		power-source = <0>;
 	};
 };
 
@@ -1445,17 +1262,6 @@
 		power-source = <0>;
 	};
 
-	upd_hub_rst_state: upd-hub-rst-state {
-		pins = "gpio4";
-		function = "normal";
-
-		bias-disable;
-		input-disable;
-		output-enable;
-		output-high;
-		power-source = <0>;
-	};
-
 	tc9563_resx_n: tc9563-resx-state {
 		pins = "gpio1";
 		function = "normal";
@@ -1523,22 +1329,6 @@
 		 */
 		bias-pull-up;
 	};
-
-       usb2_id_detect: usb2-id-detect-state {
-               pins = "gpio61";
-               function = "gpio";
-	       drive-strength = <2>;
-               bias-pull-down;
-       };
-
-        usb2_vbus_supply: usb2-vbus-supply--state {
-                pins = "gpio63";
-		function = "normal";
-
-                output-enable;
-                input-disable;
-                power-source = <0>;
-        };
 };
 
 &uart5 {
@@ -1594,40 +1384,13 @@
 };
 
 &usb_1_qmpphy {
-	vdda-phy-supply = <&vreg_l1b_0p912>;
-	vdda-pll-supply = <&vreg_l6b_1p2>;
+	vdda-phy-supply = <&vreg_l6b_1p2>;
+	vdda-pll-supply = <&vreg_l1b_0p912>;
 
 	mode-switch;
 	orientation-switch;
 
 	status = "okay";
-};
-
-&usb_2 {
-	dr_mode = "otg";
-	usb-role-switch;
-	status = "okay";
-
-	ports {
-               #address-cells = <1>;
-               #size-cells = <0>;
-
-               port@0 {
-                       reg = <0>;
-
-                       usb2_controller_ep: endpoint {
-                               remote-endpoint = <&usb2_connector_ep>;
-                       };
-               };
-       };
-};
-
-&usb_2_hsphy {
-       vdda-pll-supply = <&vreg_l10c_0p88>;
-       vdda18-supply = <&vreg_l1c_1p8>;
-       vdda33-supply = <&vreg_l2b_3p072>;
-
-       status = "okay";
 };
 
 &usb_dp_qmpphy_out {
@@ -1679,29 +1442,11 @@
 };
 
 &pm7250b_gpios {
-	upd_pwr_en1_state: upd-pwr-en1-state {
-		pins = "gpio1";
-		function = "normal";
-
-		output-enable;
-		input-disable;
-		power-source = <0>;
-	};
-
 	lt9611_rst_pin: lt9611-rst-state {
 		pins = "gpio2";
 		function = "normal";
 
 		output-high;
-		input-disable;
-		power-source = <0>;
-	};
-
-	upd_pwr_en2_state: upd-pwr-en2-state {
-		pins = "gpio4";
-		function = "normal";
-
-		output-enable;
 		input-disable;
 		power-source = <0>;
 	};
@@ -1749,14 +1494,6 @@
 		pins = "gpio91";
 		function = "gpio";
 		bias-pull-up;
-	};
-
-	usb_hub_reset_state: usb-hub-reset-state {
-		pins = "gpio162";
-		function = "gpio";
-
-		drive-strength = <2>;
-		bias-disable;
 	};
 };
 

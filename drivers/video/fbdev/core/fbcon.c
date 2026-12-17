@@ -621,13 +621,6 @@ static void fbcon_prepare_logo(struct vc_data *vc, struct fb_info *info,
 		erase &= ~0x400;
 	logo_height = fb_prepare_logo(info, par->rotate);
 	logo_lines = DIV_ROUND_UP(logo_height, vc->vc_font.height);
-	logo_lines = min(logo_lines, rows);
-	logo_lines = min(logo_lines, new_rows - 1);
-	if (logo_lines <= 0) {
-		logo_lines = 0;
-		logo_shown = FBCON_LOGO_DONTSHOW;
-		return;
-	}
 	q = (unsigned short *) (vc->vc_origin +
 				vc->vc_size_row * rows);
 	step = logo_lines * cols;
@@ -2426,18 +2419,6 @@ static int fbcon_do_set_font(struct vc_data *vc, int w, int h, int charcount,
 	int resize, ret, old_userfont, old_width, old_height, old_charcount;
 	u8 *old_data = vc->vc_font.data;
 	unsigned short old_hi_font_mask = vc->vc_hi_font_mask;
-#ifdef CONFIG_FRAMEBUFFER_CONSOLE_ROTATION
-	struct {
-		u8 *fontbuffer;
-		u8 *fontdata;
-		unsigned int font_width;
-		unsigned int font_height;
-		unsigned int font_charcount;
-		int cur_rotate;
-		u32 fd_size;
-	} saved_rotated = { };
-	bool rotated_saved = false;
-#endif
 
 	resize = (w != vc->vc_font.width) || (h != vc->vc_font.height);
 	vc->vc_font.data = (void *)(p->fontdata = data);
@@ -2457,37 +2438,6 @@ static int fbcon_do_set_font(struct vc_data *vc, int w, int h, int charcount,
 	else if (!vc->vc_hi_font_mask && charcount == 512)
 		set_vc_hi_font(vc, true);
 
-	/*
-	 * Select the console's blitting state and update the rotated font
-	 * cache to match the new font before rendering below can use it. Keep
-	 * the old cache until the font change can no longer fail.
-	 */
-	if (con_is_visible(vc)) {
-		set_blitting_type(vc, info);
-		if (par->bitops->rotate_font) {
-#ifdef CONFIG_FRAMEBUFFER_CONSOLE_ROTATION
-			saved_rotated.fontbuffer = par->fontbuffer;
-			saved_rotated.fontdata = par->fontdata;
-			saved_rotated.font_width = par->font_width;
-			saved_rotated.font_height = par->font_height;
-			saved_rotated.font_charcount = par->font_charcount;
-			saved_rotated.cur_rotate = par->cur_rotate;
-			saved_rotated.fd_size = par->fd_size;
-			par->fontbuffer = NULL;
-			par->fontdata = NULL;
-			par->font_width = 0;
-			par->font_height = 0;
-			par->font_charcount = 0;
-			par->cur_rotate = 0;
-			par->fd_size = 0;
-			rotated_saved = true;
-#endif
-			ret = par->bitops->rotate_font(info, vc);
-			if (ret)
-				goto err_out;
-		}
-	}
-
 	if (resize) {
 		int cols, rows;
 
@@ -2504,27 +2454,11 @@ static int fbcon_do_set_font(struct vc_data *vc, int w, int h, int charcount,
 		update_screen(vc);
 	}
 
-#ifdef CONFIG_FRAMEBUFFER_CONSOLE_ROTATION
-	if (rotated_saved)
-		kfree(saved_rotated.fontbuffer);
-#endif
 	if (old_userfont && (--REFCOUNT(old_data) == 0))
 		kfree(old_data - FONT_EXTRA_WORDS * sizeof(int));
 	return 0;
 
 err_out:
-#ifdef CONFIG_FRAMEBUFFER_CONSOLE_ROTATION
-	if (rotated_saved) {
-		kfree(par->fontbuffer);
-		par->fontbuffer = saved_rotated.fontbuffer;
-		par->fontdata = saved_rotated.fontdata;
-		par->font_width = saved_rotated.font_width;
-		par->font_height = saved_rotated.font_height;
-		par->font_charcount = saved_rotated.font_charcount;
-		par->cur_rotate = saved_rotated.cur_rotate;
-		par->fd_size = saved_rotated.fd_size;
-	}
-#endif
 	p->fontdata = old_data;
 	vc->vc_font.data = old_data;
 
@@ -2543,10 +2477,6 @@ err_out:
 		set_vc_hi_font(vc, true);
 	else if (!old_hi_font_mask && vc->vc_hi_font_mask)
 		set_vc_hi_font(vc, false);
-
-	/* Re-upload the restored font map on tile-blitting hardware. */
-	if (con_is_visible(vc))
-		set_blitting_type(vc, info);
 
 	return ret;
 }
@@ -2723,9 +2653,8 @@ void fbcon_suspended(struct fb_info *info)
 		return;
 	vc = vc_cons[par->currcon].d;
 
-	/* Clear cursor, restore saved data when in text mode */
-	if ((vc->vc_mode == KD_TEXT) && con_is_visible(vc))
-		fbcon_cursor(vc, false);
+	/* Clear cursor, restore saved data */
+	fbcon_cursor(vc, false);
 }
 
 void fbcon_resumed(struct fb_info *info)
@@ -2737,9 +2666,7 @@ void fbcon_resumed(struct fb_info *info)
 		return;
 	vc = vc_cons[par->currcon].d;
 
-	/* Update screen when in text mode only */
-	if ((vc->vc_mode == KD_TEXT) && con_is_visible(vc))
-		update_screen(vc);
+	update_screen(vc);
 }
 
 static void fbcon_modechanged(struct fb_info *info)

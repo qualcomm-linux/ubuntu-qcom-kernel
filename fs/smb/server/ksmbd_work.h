@@ -68,7 +68,7 @@ struct ksmbd_work {
 
 	void				*tr_buf;
 
-	unsigned int			state;
+	unsigned char			state;
 	/* No response for cancelled request */
 	bool                            send_no_response:1;
 	/* Request is encrypted */

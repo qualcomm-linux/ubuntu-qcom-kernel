@@ -55,7 +55,7 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_prog *prog)
 
 	tmp = bpf_jit_blind_constants(prog);
 	if (IS_ERR(tmp))
-		return PTR_ERR(tmp) == -EINTR ? tmp : orig_prog;
+		return orig_prog;
 	if (tmp != prog) {
 		tmp_blinded = true;
 		prog = tmp;
@@ -251,7 +251,6 @@ void bpf_jit_free(struct bpf_prog *prog)
 		 */
 		if (jit_data) {
 			bpf_jit_binary_pack_finalize(jit_data->ro_header, jit_data->header);
-			kfree(jit_data->ctx.offset);
 			kfree(jit_data);
 		}
 		hdr = bpf_jit_binary_pack_hdr(prog);

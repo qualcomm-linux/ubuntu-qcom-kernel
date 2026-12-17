@@ -1655,8 +1655,7 @@ static int vcn_v4_0_3_reset_jpeg_pre_helper(struct amdgpu_device *adev, int inst
 		/* if Jobs are still pending after timeout,
 		 * We'll handle them in the bottom helper
 		 */
-		amdgpu_fence_wait_polling(ring, wait_seq,
-					  jiffies_to_usecs(adev->video_timeout));
+		amdgpu_fence_wait_polling(ring, wait_seq, adev->video_timeout);
        }
 
 	return 0;
@@ -1670,7 +1669,7 @@ static int vcn_v4_0_3_reset_jpeg_post_helper(struct amdgpu_device *adev, int ins
 	for (i = 0; i < adev->jpeg.num_jpeg_rings; ++i) {
 		ring = &adev->jpeg.inst[inst].ring_dec[i];
 		/* Force completion of any remaining jobs */
-		amdgpu_fence_driver_force_completion(ring, NULL);
+		amdgpu_fence_driver_force_completion(ring);
 
 		if (ring->use_doorbell)
 			WREG32_SOC15_OFFSET(

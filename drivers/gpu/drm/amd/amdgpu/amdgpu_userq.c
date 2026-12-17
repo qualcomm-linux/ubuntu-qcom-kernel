@@ -177,7 +177,7 @@ static void amdgpu_userq_hang_detect_work(struct work_struct *work)
 void amdgpu_userq_start_hang_detect_work(struct amdgpu_usermode_queue *queue)
 {
 	struct amdgpu_device *adev;
-	unsigned long timeout_jiffies;
+	unsigned long timeout_ms;
 
 	if (!queue || !queue->userq_mgr || !queue->userq_mgr->adev)
 		return;
@@ -186,23 +186,23 @@ void amdgpu_userq_start_hang_detect_work(struct amdgpu_usermode_queue *queue)
 	/* Determine timeout based on queue type */
 	switch (queue->queue_type) {
 	case AMDGPU_RING_TYPE_GFX:
-		timeout_jiffies = adev->gfx_timeout;
+		timeout_ms = adev->gfx_timeout;
 		break;
 	case AMDGPU_RING_TYPE_COMPUTE:
-		timeout_jiffies = adev->compute_timeout;
+		timeout_ms = adev->compute_timeout;
 		break;
 	case AMDGPU_RING_TYPE_SDMA:
-		timeout_jiffies = adev->sdma_timeout;
+		timeout_ms = adev->sdma_timeout;
 		break;
 	default:
-		timeout_jiffies = adev->gfx_timeout;
+		timeout_ms = adev->gfx_timeout;
 		break;
 	}
 
 	/* Store the fence to monitor and schedule hang detection */
 	WRITE_ONCE(queue->hang_detect_fence, queue->last_fence);
 	schedule_delayed_work(&queue->hang_detect_work,
-		     timeout_jiffies);
+		     msecs_to_jiffies(timeout_ms));
 }
 
 void amdgpu_userq_process_fence_irq(struct amdgpu_device *adev, u32 doorbell)
@@ -536,20 +536,16 @@ int amdgpu_userq_create_object(struct amdgpu_userq_mgr *uq_mgr,
 		goto free_obj;
 	}
 
-	r = amdgpu_bo_pin(userq_obj->obj, AMDGPU_GEM_DOMAIN_GTT);
-	if (r)
-		goto unresv;
-
 	r = amdgpu_ttm_alloc_gart(&(userq_obj->obj)->tbo);
 	if (r) {
 		drm_file_err(uq_mgr->file, "Failed to alloc GART for userqueue object (%d)", r);
-		goto unpin_bo;
+		goto unresv;
 	}
 
 	r = amdgpu_bo_kmap(userq_obj->obj, &userq_obj->cpu_ptr);
 	if (r) {
 		drm_file_err(uq_mgr->file, "Failed to map BO for userqueue (%d)", r);
-		goto unpin_bo;
+		goto unresv;
 	}
 
 	userq_obj->gpu_addr = amdgpu_bo_gpu_offset(userq_obj->obj);
@@ -557,13 +553,11 @@ int amdgpu_userq_create_object(struct amdgpu_userq_mgr *uq_mgr,
 	memset(userq_obj->cpu_ptr, 0, size);
 	return 0;
 
-unpin_bo:
-	amdgpu_bo_unpin(userq_obj->obj);
 unresv:
 	amdgpu_bo_unreserve(userq_obj->obj);
+
 free_obj:
 	amdgpu_bo_unref(&userq_obj->obj);
-
 	return r;
 }
 
@@ -571,7 +565,6 @@ void amdgpu_userq_destroy_object(struct amdgpu_userq_mgr *uq_mgr,
 				 struct amdgpu_userq_obj *userq_obj)
 {
 	amdgpu_bo_kunmap(userq_obj->obj);
-	amdgpu_bo_unpin(userq_obj->obj);
 	amdgpu_bo_unref(&userq_obj->obj);
 }
 
@@ -583,7 +576,6 @@ amdgpu_userq_get_doorbell_index(struct amdgpu_userq_mgr *uq_mgr,
 	uint64_t index;
 	struct drm_gem_object *gobj;
 	struct amdgpu_userq_obj *db_obj = db_info->db_obj;
-	struct amdgpu_bo *abo;
 	int r, db_size;
 
 	gobj = drm_gem_object_lookup(filp, db_info->doorbell_handle);
@@ -592,17 +584,7 @@ amdgpu_userq_get_doorbell_index(struct amdgpu_userq_mgr *uq_mgr,
 		return -EINVAL;
 	}
 
-	/*
-	 * Pinning a regular BO into the doorbell domain would discard its
-	 * contents, possibly those of a buffer shared by another client.
-	 */
-	abo = gem_to_amdgpu_bo(gobj);
-	if (!(abo->preferred_domains & AMDGPU_GEM_DOMAIN_DOORBELL)) {
-		drm_gem_object_put(gobj);
-		return -EINVAL;
-	}
-
-	db_obj->obj = amdgpu_bo_ref(abo);
+	db_obj->obj = amdgpu_bo_ref(gem_to_amdgpu_bo(gobj));
 	drm_gem_object_put(gobj);
 
 	r = amdgpu_bo_reserve(db_obj->obj, true);
@@ -1129,7 +1111,7 @@ amdgpu_userq_bo_validate(struct amdgpu_device *adev, struct drm_exec *exec,
 {
 	struct ttm_operation_ctx ctx = { false, false };
 	struct amdgpu_bo_va *bo_va;
-	struct amdgpu_bo *bo, *tmp;
+	struct amdgpu_bo *bo;
 	int ret;
 
 	spin_lock(&vm->status_lock);
@@ -1137,13 +1119,10 @@ amdgpu_userq_bo_validate(struct amdgpu_device *adev, struct drm_exec *exec,
 		bo_va = list_first_entry(&vm->invalidated,
 					 struct amdgpu_bo_va,
 					 base.vm_status);
-		bo = bo_va->base.bo;
-		tmp = amdgpu_bo_ref(bo);
 		spin_unlock(&vm->status_lock);
 
-		ret = drm_exec_prepare_obj(exec, &bo->tbo.base,
-					   TTM_NUM_MOVE_FENCES + 1);
-		amdgpu_bo_unref(&tmp);
+		bo = bo_va->base.bo;
+		ret = drm_exec_prepare_obj(exec, &bo->tbo.base, 2);
 		if (unlikely(ret))
 			return ret;
 

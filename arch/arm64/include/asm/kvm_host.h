@@ -308,7 +308,7 @@ struct kvm_arch {
 	 * Stage 2 paging state for VMs with nested S2 using a virtual
 	 * VMID.
 	 */
-	struct kvm_s2_mmu **nested_mmus;
+	struct kvm_s2_mmu *nested_mmus;
 	size_t nested_mmus_size;
 	int nested_mmus_next;
 
@@ -863,10 +863,11 @@ struct kvm_vcpu_arch {
 	/*
 	 * Don't run the guest (internal implementation need).
 	 *
-	 * Contrary to the flags above, this is updated outside of
-	 * a vcpu context, and thus cannot be mixed with the flags.
+	 * Contrary to the flags above, this is set/cleared outside of
+	 * a vcpu context, and thus cannot be mixed with the flags
+	 * themselves (or the flag accesses need to be made atomic).
 	 */
-	atomic_t pause;
+	bool pause;
 
 	/*
 	 * We maintain more than a single set of debug registers to support
@@ -1629,7 +1630,6 @@ static inline bool kvm_arch_has_irq_bypass(void)
 	return true;
 }
 
-void kvm_idregs_enforce_dependencies(struct kvm *kvm);
 void compute_fgu(struct kvm *kvm, enum fgt_group_id fgt);
 struct resx get_reg_fixed_bits(struct kvm *kvm, enum vcpu_sysreg reg);
 void check_feature_map(void);

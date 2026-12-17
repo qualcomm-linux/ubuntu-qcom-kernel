@@ -127,16 +127,10 @@ next_attr:
 
 	if (le && le->vcn) {
 		/* This is non primary attribute segment. Ignore if not MFT. */
-		if (ino != MFT_REC_MFT)
+		if (ino != MFT_REC_MFT || attr->type != ATTR_DATA)
 			goto next_attr;
 
-		if (attr->type == ATTR_DATA)
-			run = &ni->file.run;
-		else if (attr->type == ATTR_BITMAP)
-			run = &sbi->mft.bitmap.run;
-		else
-			goto next_attr;
-
+		run = &ni->file.run;
 		asize = le32_to_cpu(attr->size);
 		goto attr_unpack_run;
 	}
@@ -1720,10 +1714,10 @@ int ntfs_create_inode(struct mnt_idmap *idmap, struct inode *dir,
 		goto out6;
 
 	/*
-	 * Call 'd_instantiate_new' after inode->i_op is set
+	 * Call 'd_instantiate' after inode->i_op is set
 	 * but before finish_open.
 	 */
-	d_instantiate_new(dentry, inode);
+	d_instantiate(dentry, inode);
 
 	/* Set original time. inode times (i_ctime) may be changed in ntfs_init_acl. */
 	inode_set_atime_to_ts(inode, ni->i_crtime);
@@ -1770,6 +1764,9 @@ out2:
 out1:
 	if (!fnd)
 		ni_unlock(dir_ni);
+
+	if (!err)
+		unlock_new_inode(inode);
 
 	return err;
 }

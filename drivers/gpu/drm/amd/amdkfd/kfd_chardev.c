@@ -365,10 +365,12 @@ static int kfd_ioctl_create_queue(struct file *filep, struct kfd_process *p,
 		}
 	}
 
-	err = kfd_alloc_process_doorbells(dev->kfd, pdd);
-	if (err) {
-		pr_debug("failed to allocate process doorbells\n");
-		goto err_bind_process;
+	if (!pdd->qpd.proc_doorbells) {
+		err = kfd_alloc_process_doorbells(dev->kfd, pdd);
+		if (err) {
+			pr_debug("failed to allocate process doorbells\n");
+			goto err_bind_process;
+		}
 	}
 
 	err = kfd_queue_acquire_buffers(pdd, &q_properties);
@@ -1048,19 +1050,11 @@ static int kfd_ioctl_get_available_memory(struct file *filep,
 {
 	struct kfd_ioctl_get_available_memory_args *args = data;
 	struct kfd_process_device *pdd = kfd_lock_pdd_by_id(p, args->gpu_id);
-	struct amdgpu_device *adev;
-	size_t available;
 
 	if (!pdd)
 		return -EINVAL;
-
-	adev = pdd->dev->adev;
-	available = amdgpu_amdkfd_get_available_memory(adev, pdd->dev->node_id);
-	if (adev->apu_prefer_gtt)
-		args->available = ALIGN_DOWN(available, PAGE_SIZE);
-	else
-		args->available = ALIGN_DOWN(available, VRAM_AVAILABLITY_ALIGN);
-
+	args->available = amdgpu_amdkfd_get_available_memory(pdd->dev->adev,
+							pdd->dev->node_id);
 	kfd_unlock_pdd(pdd);
 	return 0;
 }
@@ -1248,9 +1242,6 @@ static int kfd_ioctl_free_memory_of_gpu(struct file *filep,
 		ret = -EINVAL;
 		goto err_unlock;
 	}
-
-	/* Queues a reset could not stop may still access the buffer */
-	kfd_process_wait_gpu_reset_complete(p);
 
 	ret = amdgpu_amdkfd_gpuvm_free_memory_of_gpu(pdd->dev->adev,
 				(struct kgd_mem *)mem, pdd->drm_priv, &size);
@@ -1553,10 +1544,16 @@ static int kfd_ioctl_get_dmabuf_info(struct file *filep,
 	if (!dev)
 		return -EINVAL;
 
+	if (args->metadata_ptr) {
+		metadata_buffer = kzalloc(args->metadata_size, GFP_KERNEL);
+		if (!metadata_buffer)
+			return -ENOMEM;
+	}
+
 	/* Get dmabuf info from KGD */
 	r = amdgpu_amdkfd_get_dmabuf_info(dev->adev, args->dmabuf_fd,
 					  &dmabuf_adev, &args->size,
-					  &metadata_buffer, args->metadata_size,
+					  metadata_buffer, args->metadata_size,
 					  &args->metadata_size, &flags, &xcp_id);
 	if (r)
 		goto exit;
@@ -1568,7 +1565,7 @@ static int kfd_ioctl_get_dmabuf_info(struct file *filep,
 	args->flags = flags;
 
 	/* Copy metadata buffer to user mode */
-	if (metadata_buffer && args->metadata_ptr) {
+	if (metadata_buffer) {
 		r = copy_to_user((void __user *)args->metadata_ptr,
 				 metadata_buffer, args->metadata_size);
 		if (r != 0)
@@ -2316,9 +2313,11 @@ static int criu_restore_devices(struct kfd_process *p,
 			goto exit;
 		}
 
-		ret = kfd_alloc_process_doorbells(dev->kfd, pdd);
-		if (ret)
-			goto exit;
+		if (!pdd->qpd.proc_doorbells) {
+			ret = kfd_alloc_process_doorbells(dev->kfd, pdd);
+			if (ret)
+				goto exit;
+		}
 	}
 
 	/*
@@ -2728,7 +2727,6 @@ static int criu_process_info(struct file *filep,
 				struct kfd_process *p,
 				struct kfd_ioctl_criu_args *args)
 {
-	bool paused_here = false;
 	int ret = 0;
 
 	mutex_lock(&p->mutex);
@@ -2739,15 +2737,11 @@ static int criu_process_info(struct file *filep,
 		goto err_unlock;
 	}
 
-	/* UNPAUSE restores the queues once, so evict them only once */
-	if (!p->queues_paused) {
-		ret = kfd_process_evict_queues(p, KFD_QUEUE_EVICTION_CRIU_CHECKPOINT);
-		if (ret)
-			goto err_unlock;
+	ret = kfd_process_evict_queues(p, KFD_QUEUE_EVICTION_CRIU_CHECKPOINT);
+	if (ret)
+		goto err_unlock;
 
-		p->queues_paused = true;
-		paused_here = true;
-	}
+	p->queues_paused = true;
 
 	args->pid = task_pid_nr_ns(p->lead_thread,
 					task_active_pid_ns(p->lead_thread));
@@ -2762,7 +2756,7 @@ static int criu_process_info(struct file *filep,
 				args->priv_data_size);
 
 err_unlock:
-	if (ret && paused_here) {
+	if (ret) {
 		kfd_process_restore_queues(p);
 		p->queues_paused = false;
 	}

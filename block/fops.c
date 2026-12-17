@@ -218,7 +218,8 @@ static ssize_t __blkdev_direct_IO(struct kiocb *iocb, struct iov_iter *iter,
 
 		ret = blkdev_iov_iter_get_pages(bio, iter, bdev);
 		if (unlikely(ret)) {
-			bio_endio_status(bio, BLK_STS_IOERR);
+			bio->bi_status = BLK_STS_IOERR;
+			bio_endio(bio);
 			break;
 		}
 		if (iocb->ki_flags & IOCB_NOWAIT) {
@@ -238,10 +239,8 @@ static ssize_t __blkdev_direct_IO(struct kiocb *iocb, struct iov_iter *iter,
 		}
 		if (iocb->ki_flags & IOCB_HAS_METADATA) {
 			ret = bio_integrity_map_iter(bio, iocb->private);
-			if (unlikely(ret)) {
-				bio_endio_status(bio, errno_to_blk_status(ret));
-				break;
-			}
+			if (unlikely(ret))
+				goto fail;
 		}
 
 		if (is_read) {
@@ -403,11 +402,6 @@ static ssize_t blkdev_direct_IO(struct kiocb *iocb, struct iov_iter *iter)
 
 	if (blkdev_dio_invalid(bdev, iocb, iter))
 		return -EINVAL;
-
-	/* HIPRI needs private as bio; HAS_METADATA keeps it as uio_meta */
-	if ((iocb->ki_flags & IOCB_HIPRI) &&
-	    (iocb->ki_flags & IOCB_HAS_METADATA))
-		return -EOPNOTSUPP;
 
 	if (iov_iter_rw(iter) == WRITE) {
 		u16 max_write_streams = bdev_max_write_streams(bdev);

@@ -116,25 +116,17 @@ static struct vgic_irq *vgic_add_lpi(struct kvm *kvm, u32 intid,
 		kfree(irq);
 		irq = oldirq;
 	} else {
-		/*
-		 * The entry is either empty or contains a dead LPI (refcount=0)
-		 * from the deferred release path, pending cleanup by
-		 * vgic_release_deleted_lpis(). Evict and free it if present.
-		 */
-		oldirq = __xa_store(&dist->lpi_xa, intid, irq, 0);
-		ret = xa_err(oldirq);
-		if (ret) {
-			xa_unlock_irqrestore(&dist->lpi_xa, flags);
-			kfree(irq);
-
-			return ERR_PTR(ret);
-		}
-
-		if (oldirq && !WARN_ON_ONCE(refcount_read(&oldirq->refcount)))
-			kfree_rcu(oldirq, rcu);
+		ret = xa_err(__xa_store(&dist->lpi_xa, intid, irq, 0));
 	}
 
 	xa_unlock_irqrestore(&dist->lpi_xa, flags);
+
+	if (ret) {
+		xa_release(&dist->lpi_xa, intid);
+		kfree(irq);
+
+		return ERR_PTR(ret);
+	}
 
 	/*
 	 * We "cache" the configuration table entries in our struct vgic_irq's.
@@ -318,16 +310,12 @@ static int update_lpi_config(struct kvm *kvm, struct vgic_irq *irq,
 	return ret;
 }
 
-static int update_affinity(struct vgic_irq *irq,
-			   struct kvm_vcpu *from_vcpu, struct kvm_vcpu *vcpu)
+static int update_affinity(struct vgic_irq *irq, struct kvm_vcpu *vcpu)
 {
 	struct its_vlpi_map map;
 	int ret;
 
 	guard(raw_spinlock_irqsave)(&irq->irq_lock);
-	if (from_vcpu && irq->target_vcpu != from_vcpu)
-		return 0;
-
 	irq->target_vcpu = vcpu;
 
 	if (!irq->hw)
@@ -365,7 +353,7 @@ static void update_affinity_ite(struct kvm *kvm, struct its_ite *ite)
 		return;
 
 	vcpu = collection_to_vcpu(kvm, ite->collection);
-	update_affinity(ite->irq, NULL, vcpu);
+	update_affinity(ite->irq, vcpu);
 }
 
 /*
@@ -774,30 +762,12 @@ static void its_free_ite(struct kvm *kvm, struct its_ite *ite)
 				its_unmap_vlpi(ite->irq->host_irq);
 
 			irq->hw = false;
-			irq->mapped = false;
 		}
 
 		vgic_put_irq(kvm, ite->irq);
 	}
 
 	kfree(ite);
-}
-
-/* Mapping one LPI from two events is UNPREDICTABLE: the first ITE keeps it. */
-static bool vgic_its_map_lpi(struct kvm *kvm, struct its_ite *ite,
-			     struct vgic_irq *irq, struct kvm_vcpu *vcpu)
-{
-	scoped_guard(raw_spinlock_irqsave, &irq->irq_lock) {
-		if (!irq->mapped) {
-			irq->mapped = true;
-			irq->target_vcpu = vcpu;
-			ite->irq = irq;
-			return true;
-		}
-	}
-
-	vgic_put_irq(kvm, irq);
-	return false;
 }
 
 static u64 its_cmd_mask_field(u64 *its_cmd, int word, int shift, int size)
@@ -876,7 +846,7 @@ static int vgic_its_cmd_handle_movi(struct kvm *kvm, struct vgic_its *its,
 
 	vgic_its_invalidate_cache(its);
 
-	return update_affinity(ite->irq, NULL, vcpu);
+	return update_affinity(ite->irq, vcpu);
 }
 
 static bool __is_visible_gfn_locked(struct vgic_its *its, gpa_t gpa)
@@ -1109,14 +1079,13 @@ static int vgic_its_cmd_handle_mapi(struct kvm *kvm, struct vgic_its *its,
 		vcpu = collection_to_vcpu(kvm, collection);
 
 	irq = vgic_add_lpi(kvm, lpi_nr, vcpu);
-	if (!IS_ERR(irq) && !vgic_its_map_lpi(kvm, ite, irq, vcpu))
-		irq = ERR_PTR(-EEXIST);
 	if (IS_ERR(irq)) {
 		if (new_coll)
 			vgic_its_free_collection(its, coll_id);
 		its_free_ite(kvm, ite);
 		return PTR_ERR(irq);
 	}
+	ite->irq = irq;
 
 	return 0;
 }
@@ -1404,7 +1373,7 @@ static int vgic_its_cmd_handle_movall(struct kvm *kvm, struct vgic_its *its,
 		if (!irq)
 			continue;
 
-		update_affinity(irq, vcpu1, vcpu2);
+		update_affinity(irq, vcpu2);
 
 		vgic_put_irq(kvm, irq);
 	}
@@ -1679,7 +1648,7 @@ static void vgic_mmio_write_its_baser(struct kvm *kvm,
 				      unsigned long val)
 {
 	const struct vgic_its_abi *abi = vgic_its_get_abi(its);
-	u64 old, entry_size, table_type;
+	u64 entry_size, table_type;
 	u64 reg, *regptr, clearbits = 0;
 
 	/* When GITS_CTLR.Enable is 1, we ignore write accesses. */
@@ -1702,9 +1671,7 @@ static void vgic_mmio_write_its_baser(struct kvm *kvm,
 		return;
 	}
 
-	old = *regptr;
-
-	reg = update_64bit_reg(old, addr & 7, len, val);
+	reg = update_64bit_reg(*regptr, addr & 7, len, val);
 	reg &= ~GITS_BASER_RO_MASK;
 	reg &= ~clearbits;
 
@@ -1714,8 +1681,7 @@ static void vgic_mmio_write_its_baser(struct kvm *kvm,
 
 	*regptr = reg;
 
-	/* The ITS driver rewrites an unchanged GITS_BASER<n> on resume. */
-	if (reg != old) {
+	if (!(reg & GITS_BASER_VALID)) {
 		/* Take the its_lock to prevent a race with a save/restore */
 		mutex_lock(&its->its_lock);
 		switch (table_type) {
@@ -1726,8 +1692,6 @@ static void vgic_mmio_write_its_baser(struct kvm *kvm,
 			vgic_its_free_collection_list(kvm, its);
 			break;
 		}
-		/* A concurrent injection may have cached a translation. */
-		vgic_its_invalidate_cache(its);
 		mutex_unlock(&its->its_lock);
 	}
 }
@@ -2048,22 +2012,18 @@ out:
 	return ret;
 }
 
-static u32 compute_next_devid_offset(struct vgic_its *its, u64 baser,
+static u32 compute_next_devid_offset(struct list_head *h,
 				     struct its_device *dev)
 {
-	struct its_device *next = dev;
+	struct its_device *next;
+	u32 next_offset;
 
-	/*
-	 * Point at the next device vgic_its_save_device_tables() saves. It
-	 * sorts device_list first, so the subtraction cannot underflow.
-	 */
-	list_for_each_entry_continue(next, &its->device_list, dev_list) {
-		if (vgic_its_check_id(its, baser, next->device_id, NULL))
-			return min_t(u32, next->device_id - dev->device_id,
-				     VITS_DTE_MAX_DEVID_OFFSET);
-	}
+	if (list_is_last(&dev->dev_list, h))
+		return 0;
+	next = list_next_entry(dev, dev_list);
+	next_offset = next->device_id - dev->device_id;
 
-	return 0;
+	return min_t(u32, next_offset, VITS_DTE_MAX_DEVID_OFFSET);
 }
 
 static u32 compute_next_eventid_offset(struct list_head *h, struct its_ite *ite)
@@ -2227,10 +2187,7 @@ static int vgic_its_restore_ite(struct vgic_its *its, u32 event_id,
 		its_free_ite(kvm, ite);
 		return PTR_ERR(irq);
 	}
-
-	/* Drop an ITE whose LPI another ITE maps, as MAPTI does. */
-	if (!vgic_its_map_lpi(kvm, ite, irq, vcpu))
-		its_free_ite(kvm, ite);
+	ite->irq = irq;
 
 	return offset;
 }
@@ -2306,18 +2263,17 @@ static int vgic_its_restore_itt(struct vgic_its *its, struct its_device *dev)
  * vgic_its_save_dte - Save a device table entry at a given GPA
  *
  * @its: ITS handle
- * @baser: GITS_BASER<dev> the caller is saving against
  * @dev: ITS device
  * @ptr: GPA
  */
-static int vgic_its_save_dte(struct vgic_its *its, u64 baser,
-			     struct its_device *dev, gpa_t ptr)
+static int vgic_its_save_dte(struct vgic_its *its, struct its_device *dev,
+			     gpa_t ptr)
 {
 	u64 val, itt_addr_field;
 	u32 next_offset;
 
 	itt_addr_field = dev->itt_addr >> 8;
-	next_offset = compute_next_devid_offset(its, baser, dev);
+	next_offset = compute_next_devid_offset(&its->device_list, dev);
 	val = (1ULL << KVM_ITS_DTE_VALID_SHIFT |
 	       ((u64)next_offset << KVM_ITS_DTE_NEXT_SHIFT) |
 	       (itt_addr_field << KVM_ITS_DTE_ITTADDR_SHIFT) |
@@ -2416,16 +2372,15 @@ static int vgic_its_save_device_tables(struct vgic_its *its)
 		int ret;
 		gpa_t eaddr;
 
-		/* Don't fail a save that userspace must be able to issue. */
 		if (!vgic_its_check_id(its, baser,
 				       dev->device_id, &eaddr))
-			continue;
+			return -EINVAL;
 
 		ret = vgic_its_save_itt(its, dev);
 		if (ret)
 			return ret;
 
-		ret = vgic_its_save_dte(its, baser, dev, eaddr);
+		ret = vgic_its_save_dte(its, dev, eaddr);
 		if (ret)
 			return ret;
 	}

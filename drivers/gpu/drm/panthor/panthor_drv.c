@@ -1716,7 +1716,7 @@ static int panthor_probe(struct platform_device *pdev)
 	ptdev = devm_drm_dev_alloc(&pdev->dev, &panthor_drm_driver,
 				   struct panthor_device, base);
 	if (IS_ERR(ptdev))
-		return PTR_ERR(ptdev);
+		return -ENOMEM;
 
 	platform_set_drvdata(pdev, ptdev);
 

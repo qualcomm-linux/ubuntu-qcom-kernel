@@ -1997,10 +1997,8 @@ static int trf7970a_startup(struct trf7970a *trf)
 		return ret;
 
 	ret = trf7970a_update_rx_gain_reduction(trf);
-	if (ret) {
-		trf7970a_power_down(trf);
+	if (ret)
 		return ret;
-	}
 
 	pm_runtime_set_active(trf->dev);
 	pm_runtime_enable(trf->dev);

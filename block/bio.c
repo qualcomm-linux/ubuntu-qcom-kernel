@@ -873,7 +873,6 @@ static int __bio_clone(struct bio *bio, struct bio *bio_src, gfp_t gfp)
 	bio->bi_ioprio = bio_src->bi_ioprio;
 	bio->bi_write_hint = bio_src->bi_write_hint;
 	bio->bi_write_stream = bio_src->bi_write_stream;
-	bio->bi_bvec_gap_bit = bio_src->bi_bvec_gap_bit;
 	bio->bi_iter = bio_src->bi_iter;
 
 	if (bio->bi_bdev) {
@@ -1371,7 +1370,7 @@ static void bio_free_folios(struct bio *bio)
 	int i;
 
 	bio_for_each_bvec_all(bv, bio, i) {
-		struct folio *folio = bvec_folio(bv);
+		struct folio *folio = page_folio(bv->bv_page);
 
 		if (!is_zero_folio(folio))
 			folio_put(folio);
@@ -1475,7 +1474,7 @@ int bio_iov_iter_bounce(struct bio *bio, struct iov_iter *iter)
 
 static void bvec_unpin(struct bio_vec *bv, bool mark_dirty)
 {
-	struct folio *folio = bvec_folio(bv);
+	struct folio *folio = page_folio(bv->bv_page);
 	size_t nr_pages = (bv->bv_offset + bv->bv_len - 1) / PAGE_SIZE -
 			bv->bv_offset / PAGE_SIZE + 1;
 
@@ -1509,7 +1508,7 @@ static void bio_iov_iter_unbounce_read(struct bio *bio, bool is_error,
 			bvec_unpin(&bio->bi_io_vec[1 + i], mark_dirty);
 	}
 
-	folio_put(bvec_folio(&bio->bi_io_vec[0]));
+	folio_put(page_folio(bio->bi_io_vec[0].bv_page));
 }
 
 /**
@@ -1886,14 +1885,6 @@ struct bio *bio_split(struct bio *bio, int sectors,
 		bio_integrity_trim(split);
 
 	bio_advance(bio, split->bi_iter.bi_size);
-
-	/*
-	 * The gap bit is set when splitting to limits and only applies to the
-	 * front bio that was split off. The remaining bio will calcualte its
-	 * gap value when it is subsequently split to limits, so it is safe to
-	 * re-initialize the value back to 0.
-	 */
-	bio->bi_bvec_gap_bit = 0;
 
 	if (bio_flagged(bio, BIO_TRACE_COMPLETION))
 		bio_set_flag(split, BIO_TRACE_COMPLETION);

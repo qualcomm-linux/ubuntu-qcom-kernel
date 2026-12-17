@@ -337,6 +337,8 @@ static void ufshcd_suspend_clkscaling(struct ufs_hba *hba);
 static int ufshcd_scale_clks(struct ufs_hba *hba, unsigned long freq,
 			     bool scale_up);
 static irqreturn_t ufshcd_intr(int irq, void *__hba);
+static int ufshcd_change_power_mode(struct ufs_hba *hba,
+			     struct ufs_pa_layer_attr *pwr_mode);
 static int ufshcd_setup_hba_vreg(struct ufs_hba *hba, bool on);
 static int ufshcd_setup_vreg(struct ufs_hba *hba, bool on);
 static inline int ufshcd_config_vreg_hpm(struct ufs_hba *hba,
@@ -1340,7 +1342,6 @@ static int ufshcd_wait_for_pending_cmds(struct ufs_hba *hba,
 			break;
 		}
 
-		__set_current_state(TASK_UNINTERRUPTIBLE);
 		io_schedule_timeout(msecs_to_jiffies(20));
 		if (ktime_to_us(ktime_sub(ktime_get(), start)) >
 		    wait_timeout_us) {
@@ -1434,16 +1435,16 @@ static int ufshcd_clock_scaling_prepare(struct ufs_hba *hba, u64 timeout_us)
 	 * clock scaling is in progress
 	 */
 	mutex_lock(&hba->host->scan_mutex);
+	blk_mq_quiesce_tagset(&hba->host->tag_set);
 	mutex_lock(&hba->wb_mutex);
 	down_write(&hba->clk_scaling_lock);
-	blk_mq_quiesce_tagset(&hba->host->tag_set);
 
 	if (!hba->clk_scaling.is_allowed ||
 	    ufshcd_wait_for_pending_cmds(hba, timeout_us)) {
 		ret = -EBUSY;
-		blk_mq_unquiesce_tagset(&hba->host->tag_set);
 		up_write(&hba->clk_scaling_lock);
 		mutex_unlock(&hba->wb_mutex);
+		blk_mq_unquiesce_tagset(&hba->host->tag_set);
 		mutex_unlock(&hba->host->scan_mutex);
 		goto out;
 	}
@@ -1457,9 +1458,9 @@ out:
 
 static void ufshcd_clock_scaling_unprepare(struct ufs_hba *hba, int err)
 {
-	blk_mq_unquiesce_tagset(&hba->host->tag_set);
 	up_write(&hba->clk_scaling_lock);
 	mutex_unlock(&hba->wb_mutex);
+	blk_mq_unquiesce_tagset(&hba->host->tag_set);
 	mutex_unlock(&hba->host->scan_mutex);
 
 	/* Enable Write Booster if current gear requires it else disable it */
@@ -3784,7 +3785,7 @@ int ufshcd_read_string_desc(struct ufs_hba *hba, u8 desc_index, u8 **buf, enum u
 {
 	struct uc_string_id *uc_str;
 	u8 *str;
-	int ret, uc_len;
+	int ret;
 
 	if (!buf)
 		return -EINVAL;
@@ -3809,19 +3810,11 @@ int ufshcd_read_string_desc(struct ufs_hba *hba, u8 desc_index, u8 **buf, enum u
 		goto out;
 	}
 
-	uc_len = uc_str->len - QUERY_DESC_HDR_SIZE;
-	if (uc_len % sizeof(*uc_str->uc)) {
-		dev_err(hba->dev, "String Desc has an odd UTF-16 payload length\n");
-		str = NULL;
-		ret = -EINVAL;
-		goto out;
-	}
-
 	if (fmt == SD_ASCII_STD) {
 		ssize_t ascii_len;
 		int i;
-		/* Allow up to three UTF-8 bytes per UTF-16 code unit plus a NUL. */
-		ascii_len = uc_len / sizeof(*uc_str->uc) * 3 + 1;
+		/* remove header and divide by 2 to move from UTF16 to UTF8 */
+		ascii_len = (uc_str->len - QUERY_DESC_HDR_SIZE) / 2 + 1;
 		str = kzalloc(ascii_len, GFP_KERNEL);
 		if (!str) {
 			ret = -ENOMEM;
@@ -3833,7 +3826,7 @@ int ufshcd_read_string_desc(struct ufs_hba *hba, u8 desc_index, u8 **buf, enum u
 		 * we need to convert to utf-8 so it can be displayed
 		 */
 		ret = utf16s_to_utf8s(uc_str->uc,
-				      uc_len / sizeof(*uc_str->uc),
+				      uc_str->len - QUERY_DESC_HDR_SIZE,
 				      UTF16_BIG_ENDIAN, str, ascii_len - 1);
 
 		/* replace non-printable or non-ASCII characters with spaces */
@@ -3843,17 +3836,11 @@ int ufshcd_read_string_desc(struct ufs_hba *hba, u8 desc_index, u8 **buf, enum u
 		str[ret++] = '\0';
 
 	} else {
-		/*
-		 * Keep the bLength-sized raw output for the RPMB device ID ABI.
-		 * The two bytes beyond the UTF-16 payload are explicitly zeroed
-		 * instead of being read past the descriptor buffer.
-		 */
-		str = kzalloc(uc_str->len, GFP_KERNEL);
+		str = kmemdup(uc_str->uc, uc_str->len, GFP_KERNEL);
 		if (!str) {
 			ret = -ENOMEM;
 			goto out;
 		}
-		memcpy(str, uc_str->uc, uc_len);
 		ret = uc_str->len;
 	}
 out:
@@ -4208,12 +4195,9 @@ int ufshcd_dme_set_attr(struct ufs_hba *hba, u32 attr_sel,
 	do {
 		/* for peer attributes we retry upon failure */
 		ret = ufshcd_send_uic_cmd(hba, &uic_cmd);
-		if (ret) {
+		if (ret)
 			dev_dbg(hba->dev, "%s: attr-id 0x%x val 0x%x error code %d\n",
 				set, UIC_GET_ATTR_ID(attr_sel), mib_val, ret);
-			uic_cmd.argument2 &= ~MASK_UIC_COMMAND_RESULT;
-			uic_cmd.argument3 = mib_val;
-		}
 	} while (ret && peer && --retries);
 
 	if (ret)
@@ -4277,11 +4261,9 @@ int ufshcd_dme_get_attr(struct ufs_hba *hba, u32 attr_sel,
 	do {
 		/* for peer attributes we retry upon failure */
 		ret = ufshcd_send_uic_cmd(hba, &uic_cmd);
-		if (ret) {
+		if (ret)
 			dev_dbg(hba->dev, "%s: attr-id 0x%x error code %d\n",
 				get, UIC_GET_ATTR_ID(attr_sel), ret);
-			uic_cmd.argument2 &= ~MASK_UIC_COMMAND_RESULT;
-		}
 	} while (ret && peer && --retries);
 
 	if (ret)
@@ -4674,26 +4656,8 @@ static int ufshcd_get_max_pwr_mode(struct ufs_hba *hba)
 	return 0;
 }
 
-/**
- * ufshcd_dme_change_power_mode() - UniPro DME Power Mode change sequence
- * @hba: per-adapter instance
- * @pwr_mode: pointer to the target power mode (gear/lane) attributes
- *
- * This function handles the low-level DME (Device Management Entity)
- * configuration required to transition the UFS link to a new power mode. It
- * performs the following steps:
- * 1. Checks if the requested mode matches the current state.
- * 2. Sets M-PHY and UniPro attributes including Gear (PA_RXGEAR/TXGEAR),
- *    Lanes, Termination, and HS Series (PA_HSSERIES).
- * 3. Configures default UniPro timeout values (DL_FC0, etc.) unless
- *    explicitly skipped via quirks.
- * 4. Triggers the actual hardware mode change via ufshcd_uic_change_pwr_mode().
- * 5. Updates the HBA's cached power information on success.
- *
- * Return: 0 on success, non-zero error code on failure.
- */
-static int ufshcd_dme_change_power_mode(struct ufs_hba *hba,
-					struct ufs_pa_layer_attr *pwr_mode)
+static int ufshcd_change_power_mode(struct ufs_hba *hba,
+			     struct ufs_pa_layer_attr *pwr_mode)
 {
 	int ret;
 
@@ -4778,34 +4742,6 @@ static int ufshcd_dme_change_power_mode(struct ufs_hba *hba,
 }
 
 /**
- * ufshcd_change_power_mode() - Change UFS Link Power Mode
- * @hba: per-adapter instance
- * @pwr_mode: pointer to the target power mode (gear/lane) attributes
- *
- * This function handles the high-level sequence for changing the UFS link
- * power mode. It triggers vendor-specific pre-change notification,
- * executes the DME (Device Management Entity) power mode change sequence,
- * and, upon success, triggers vendor-specific post-change notification.
- *
- * Return: 0 on success, non-zero error code on failure.
- */
-int ufshcd_change_power_mode(struct ufs_hba *hba,
-			     struct ufs_pa_layer_attr *pwr_mode)
-{
-	int ret;
-
-	ufshcd_vops_pwr_change_notify(hba, PRE_CHANGE, pwr_mode);
-
-	ret = ufshcd_dme_change_power_mode(hba, pwr_mode);
-
-	if (!ret)
-		ufshcd_vops_pwr_change_notify(hba, POST_CHANGE, pwr_mode);
-
-	return ret;
-}
-EXPORT_SYMBOL_GPL(ufshcd_change_power_mode);
-
-/**
  * ufshcd_config_pwr_mode - configure a new power mode
  * @hba: per-adapter instance
  * @desired_pwr_mode: desired power configuration
@@ -4818,17 +4754,19 @@ int ufshcd_config_pwr_mode(struct ufs_hba *hba,
 	struct ufs_pa_layer_attr final_params = { 0 };
 	int ret;
 
-	ret = ufshcd_vops_negotiate_pwr_mode(hba, desired_pwr_mode,
-					     &final_params);
-	if (ret) {
-		if (ret != -ENOTSUPP)
-			dev_err(hba->dev, "Failed to negotiate power mode: %d, use desired as is\n",
-				ret);
+	ret = ufshcd_vops_pwr_change_notify(hba, PRE_CHANGE,
+					desired_pwr_mode, &final_params);
 
+	if (ret)
 		memcpy(&final_params, desired_pwr_mode, sizeof(final_params));
-	}
 
-	return ufshcd_change_power_mode(hba, &final_params);
+	ret = ufshcd_change_power_mode(hba, &final_params);
+
+	if (!ret)
+		ufshcd_vops_pwr_change_notify(hba, POST_CHANGE, NULL,
+					&final_params);
+
+	return ret;
 }
 EXPORT_SYMBOL_GPL(ufshcd_config_pwr_mode);
 
@@ -5691,8 +5629,8 @@ void ufshcd_compl_one_cqe(struct ufs_hba *hba, int task_tag,
 	struct ufshcd_lrb *lrbp = scsi_cmd_priv(cmd);
 	enum utp_ocs ocs;
 
-	if (WARN_ONCE(!cmd, "invalid completion tag %d, cqe->command_desc_base_addr = %#llx\n",
-		      task_tag, cqe ? le64_to_cpu(cqe->command_desc_base_addr) : 0ULL))
+	if (WARN_ONCE(!cmd, "cqe->command_desc_base_addr = %#llx\n",
+		      le64_to_cpu(cqe->command_desc_base_addr)))
 		return;
 
 	if (hba->monitor.enabled) {
@@ -5757,37 +5695,6 @@ static void ufshcd_clear_polled(struct ufs_hba *hba,
 }
 
 /*
- * Return a bitmask of the transfer requests cleared from
- * @hba->outstanding_reqs.
- */
-static unsigned long __ufshcd_clear_outstanding_reqs(struct ufs_hba *hba,
-						     unsigned long mask,
-						     bool from_irq)
-	__must_hold(&hba->outstanding_lock)
-{
-	unsigned long completed_reqs = mask & hba->outstanding_reqs;
-
-	if (from_irq) {
-		/* Do not complete polled requests from interrupt context. */
-		ufshcd_clear_polled(hba, &completed_reqs);
-	}
-	hba->outstanding_reqs &= ~completed_reqs;
-
-	return completed_reqs;
-}
-
-/*
- * Return a bitmask of the transfer requests cleared from
- * @hba->outstanding_reqs.
- */
-static unsigned long ufshcd_clear_outstanding_reqs(struct ufs_hba *hba,
-						   unsigned long mask)
-{
-	guard(spinlock_irqsave)(&hba->outstanding_lock);
-	return __ufshcd_clear_outstanding_reqs(hba, mask, false);
-}
-
-/*
  * Return: > 0 if one or more commands have been completed or 0 if no
  * requests have been completed.
  */
@@ -5797,7 +5704,6 @@ static int ufshcd_poll(struct Scsi_Host *shost, unsigned int queue_num)
 	unsigned long completed_reqs, flags;
 	u32 tr_doorbell;
 	struct ufs_hw_queue *hwq;
-	bool from_irq;
 
 	if (hba->mcq_enabled) {
 		hwq = &hba->uhq[queue_num];
@@ -5807,9 +5713,15 @@ static int ufshcd_poll(struct Scsi_Host *shost, unsigned int queue_num)
 
 	spin_lock_irqsave(&hba->outstanding_lock, flags);
 	tr_doorbell = ufshcd_readl(hba, REG_UTP_TRANSFER_REQ_DOOR_BELL);
-	from_irq = queue_num == UFSHCD_POLL_FROM_INTERRUPT_CONTEXT;
-	completed_reqs = __ufshcd_clear_outstanding_reqs(hba, ~tr_doorbell,
-							 from_irq);
+	completed_reqs = ~tr_doorbell & hba->outstanding_reqs;
+	WARN_ONCE(completed_reqs & ~hba->outstanding_reqs,
+		  "completed: %#lx; outstanding: %#lx\n", completed_reqs,
+		  hba->outstanding_reqs);
+	if (queue_num == UFSHCD_POLL_FROM_INTERRUPT_CONTEXT) {
+		/* Do not complete polled requests from interrupt context. */
+		ufshcd_clear_polled(hba, &completed_reqs);
+	}
+	hba->outstanding_reqs &= ~completed_reqs;
 	spin_unlock_irqrestore(&hba->outstanding_lock, flags);
 
 	if (completed_reqs)
@@ -5829,6 +5741,8 @@ static bool ufshcd_mcq_force_compl_one(struct request *rq, void *priv)
 	if (blk_mq_is_reserved_rq(rq) || !hwq)
 		return true;
 
+	ufshcd_mcq_compl_all_cqes_lock(hba, hwq);
+
 	/*
 	 * For those cmds of which the cqes are not present in the cq, complete
 	 * them explicitly.
@@ -5840,6 +5754,19 @@ static bool ufshcd_mcq_force_compl_one(struct request *rq, void *priv)
 			scsi_done(cmd);
 		}
 	}
+
+	return true;
+}
+
+static bool ufshcd_mcq_compl_one(struct request *rq, void *priv)
+{
+	struct scsi_device *sdev = rq->q->queuedata;
+	struct Scsi_Host *shost = sdev->host;
+	struct ufs_hba *hba = shost_priv(shost);
+	struct ufs_hw_queue *hwq = ufshcd_mcq_req_to_hwq(hba, rq);
+
+	if (!blk_mq_is_reserved_rq(rq) && hwq)
+		ufshcd_mcq_poll_cqe_lock(hba, hwq);
 
 	return true;
 }
@@ -5858,18 +5785,10 @@ static bool ufshcd_mcq_force_compl_one(struct request *rq, void *priv)
 static void ufshcd_mcq_compl_pending_transfer(struct ufs_hba *hba,
 					      bool force_compl)
 {
-	int i;
-
-	for (i = 0; i < hba->nr_hw_queues; i++) {
-		if (force_compl)
-			ufshcd_mcq_compl_all_cqes_lock(hba, &hba->uhq[i]);
-		else
-			ufshcd_mcq_poll_cqe_lock(hba, &hba->uhq[i]);
-	}
-
-	if (force_compl)
-		blk_mq_tagset_busy_iter(&hba->host->tag_set,
-					ufshcd_mcq_force_compl_one, NULL);
+	blk_mq_tagset_busy_iter(&hba->host->tag_set,
+				force_compl ? ufshcd_mcq_force_compl_one :
+					      ufshcd_mcq_compl_one,
+				NULL);
 }
 
 /**
@@ -6635,17 +6554,11 @@ static void ufshcd_err_handling_prepare(struct ufs_hba *hba)
 	}
 	/* Wait for ongoing ufshcd_queuecommand() calls to finish. */
 	blk_mq_quiesce_tagset(&hba->host->tag_set);
-	/*
-	 * Internal commands are submitted on the pseudo SCSI device. Let them
-	 * through so that the error handler can recover the link.
-	 */
-	blk_mq_unquiesce_queue(hba->host->pseudo_sdev->request_queue);
 	cancel_work_sync(&hba->eeh_work);
 }
 
 static void ufshcd_err_handling_unprepare(struct ufs_hba *hba)
 {
-	blk_mq_quiesce_queue_nowait(hba->host->pseudo_sdev->request_queue);
 	blk_mq_unquiesce_tagset(&hba->host->tag_set);
 	ufshcd_release(hba);
 	if (ufshcd_is_clkscaling_supported(hba))
@@ -7712,8 +7625,7 @@ static bool ufshcd_clear_lu_cmds(struct request *req, void *priv)
 		return true;
 	}
 
-	if (ufshcd_clear_outstanding_reqs(hba, BIT(tag)))
-		ufshcd_compl_one_cqe(hba, tag, NULL);
+	ufshcd_compl_one_cqe(hba, tag, NULL);
 	return true;
 }
 
@@ -7857,6 +7769,7 @@ static int ufshcd_abort(struct scsi_cmnd *cmd)
 	struct ufshcd_lrb *lrbp = scsi_cmd_priv(cmd);
 	unsigned long flags;
 	int err = FAILED;
+	bool outstanding;
 	u32 reg;
 
 	ufshcd_hold(hba);
@@ -7894,6 +7807,15 @@ static int ufshcd_abort(struct scsi_cmnd *cmd)
 		ufshcd_print_tr(hba, cmd, false);
 	}
 	hba->req_abort_count++;
+
+	if (!hba->mcq_enabled && !(reg & (1 << tag))) {
+		/* only execute this code in single doorbell mode */
+		dev_err(hba->dev,
+		"%s: cmd was completed, but without a notifying intr, tag = %d",
+		__func__, tag);
+		__ufshcd_transfer_req_compl(hba, 1UL << tag);
+		goto release;
+	}
 
 	/*
 	 * Task abort to the device W-LUN is illegal. When this command
@@ -7941,8 +7863,11 @@ static int ufshcd_abort(struct scsi_cmnd *cmd)
 	 * Clear the corresponding bit from outstanding_reqs since the command
 	 * has been aborted successfully.
 	 */
-	if (ufshcd_clear_outstanding_reqs(hba, BIT(tag)) &&
-	    ufshcd_is_scsi_cmd(cmd))
+	spin_lock_irqsave(&hba->outstanding_lock, flags);
+	outstanding = __test_and_clear_bit(tag, &hba->outstanding_reqs);
+	spin_unlock_irqrestore(&hba->outstanding_lock, flags);
+
+	if (outstanding)
 		ufshcd_release_scsi_cmd(hba, cmd);
 
 	err = SUCCESS;
@@ -9314,7 +9239,6 @@ static void ufshcd_async_scan(void *data, async_cookie_t cookie)
 	ret = ufshcd_add_lus(hba);
 
 out:
-	ufshcd_release(hba);
 	pm_runtime_put_sync(hba->dev);
 
 	if (ret)
@@ -9344,10 +9268,12 @@ static enum scsi_timeout_action ufshcd_eh_timed_out(struct scsi_cmnd *scmd)
 	 */
 	if (!test_bit(SCMD_STATE_COMPLETE, &scmd->state)) {
 		if (!hba->mcq_enabled) {
+			unsigned long flags;
 			struct request *rq = scsi_cmd_to_rq(scmd);
 
-			if (!ufshcd_clear_outstanding_reqs(hba, BIT(rq->tag)))
-				return SCSI_EH_DONE;
+			spin_lock_irqsave(&hba->outstanding_lock, flags);
+			__clear_bit(rq->tag, &hba->outstanding_reqs);
+			spin_unlock_irqrestore(&hba->outstanding_lock, flags);
 		}
 
 		if (ufshcd_is_scsi_cmd(scmd)) {
@@ -11032,9 +10958,6 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	ufshcd_init_clk_gating(hba);
 
-	/* Released by ufshcd_async_scan(), or by out_release on failure. */
-	ufshcd_hold(hba);
-
 	ufshcd_init_clk_scaling(hba);
 
 	/*
@@ -11055,7 +10978,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	err = devm_request_irq(dev, irq, ufshcd_intr, IRQF_SHARED, UFSHCD, hba);
 	if (err) {
 		dev_err(hba->dev, "request irq failed\n");
-		goto out_release;
+		goto out_disable;
 	} else {
 		hba->is_irq_enabled = true;
 	}
@@ -11071,7 +10994,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 		dev_err(hba->dev, "Host controller enable failed\n");
 		ufshcd_print_evt_hist(hba);
 		ufshcd_print_host_state(hba);
-		goto out_release;
+		goto out_disable;
 	}
 
 	INIT_DELAYED_WORK(&hba->rpm_dev_flush_recheck_work, ufshcd_rpm_dev_flush_recheck_work);
@@ -11085,7 +11008,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	err = ufshcd_add_scsi_host(hba);
 	if (err)
-		goto out_release;
+		goto out_disable;
 
 	/* Hold auto suspend until async scan completes */
 	pm_runtime_get_sync(dev);
@@ -11105,7 +11028,7 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 
 	err = ufshcd_link_startup(hba);
 	if (err)
-		goto out_release;
+		goto out_disable;
 
 	if (hba->mcq_enabled)
 		ufshcd_config_mcq(hba);
@@ -11122,23 +11045,23 @@ int ufshcd_init(struct ufs_hba *hba, void __iomem *mmio_base, unsigned int irq)
 	/* Verify device initialization by sending NOP OUT UPIU */
 	err = ufshcd_verify_dev_init(hba);
 	if (err)
-		goto out_release;
+		goto out_disable;
 
 	/* Initiate UFS initialization, and waiting until completion */
 	err = ufshcd_complete_dev_init(hba);
 	if (err)
-		goto out_release;
+		goto out_disable;
 
 	err = ufshcd_device_params_init(hba);
 	if (err)
-		goto out_release;
+		goto out_disable;
 
 	err = ufshcd_post_device_init(hba);
 
 initialized:
 	ufshcd_process_probe_result(hba, probe_start, err);
 	if (err)
-		goto out_release;
+		goto out_disable;
 
 	ufs_sysfs_add_nodes(hba->dev);
 	async_schedule(ufshcd_async_scan, hba);
@@ -11147,8 +11070,6 @@ initialized:
 	ufshcd_pm_qos_init(hba);
 	return 0;
 
-out_release:
-	ufshcd_release(hba);
 out_disable:
 	hba->is_irq_enabled = false;
 	ufshcd_hba_exit(hba);

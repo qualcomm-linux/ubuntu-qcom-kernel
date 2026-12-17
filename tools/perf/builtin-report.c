@@ -246,20 +246,25 @@ static int process_feature_event(const struct perf_tool *tool,
 				 union perf_event *event)
 {
 	struct report *rep = container_of(tool, struct report, tool);
-	int ret = perf_event__process_feature(tool, session, event);
 
-	if (ret == 0 && event->header.size == sizeof(struct perf_record_header_feature) &&
-	    (int)event->feat.feat_id >= session->header.last_feat) {
-		/*
-		 * (feat_id = HEADER_LAST_FEATURE) is the end marker which means
-		 * all features are received.
-		 */
-		if (rep->header_only)
-			session_done = 1;
+	if (event->feat.feat_id < HEADER_LAST_FEATURE)
+		return perf_event__process_feature(session, event);
 
-		setup_forced_leader(rep, session->evlist);
+	if (event->feat.feat_id != HEADER_LAST_FEATURE) {
+		pr_err("failed: wrong feature ID: %" PRI_lu64 "\n",
+		       event->feat.feat_id);
+		return -1;
+	} else if (rep->header_only) {
+		session_done = 1;
 	}
-	return ret;
+
+	/*
+	 * (feat_id = HEADER_LAST_FEATURE) is the end marker which
+	 * means all features are received, now we can force the
+	 * group if needed.
+	 */
+	setup_forced_leader(rep, session->evlist);
+	return 0;
 }
 
 static int process_sample_event(const struct perf_tool *tool,
@@ -563,7 +568,7 @@ static int evlist__tty_browse_hists(struct evlist *evlist, struct report *rep, c
 
 	if (!quiet) {
 		fprintf(stdout, "#\n# Total Lost Samples: %" PRIu64 "\n#\n",
-			evlist__stats(evlist)->total_lost_samples);
+			evlist->stats.total_lost_samples);
 	}
 
 	evlist__for_each_entry(evlist, pos) {
@@ -1157,7 +1162,7 @@ static int __cmd_report(struct report *rep)
 			PERF_HPP_REPORT__BLOCK_AVG_CYCLES,
 		};
 
-		if (evlist__nr_br_cntr(session->evlist) > 0)
+		if (session->evlist->nr_br_cntr > 0)
 			block_hpps[nr_hpps++] = PERF_HPP_REPORT__BLOCK_BRANCH_COUNTER;
 
 		block_hpps[nr_hpps++] = PERF_HPP_REPORT__BLOCK_RANGE;
@@ -1292,7 +1297,7 @@ static int process_attr(const struct perf_tool *tool __maybe_unused,
 	 * on events sample_type.
 	 */
 	sample_type = evlist__combined_sample_type(*pevlist);
-	session = evlist__session(*pevlist);
+	session = (*pevlist)->session;
 	callchain_param_setup(sample_type, perf_session__e_machine(session, /*e_flags=*/NULL));
 	return 0;
 }

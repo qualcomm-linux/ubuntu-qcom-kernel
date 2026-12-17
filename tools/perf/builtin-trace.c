@@ -449,10 +449,10 @@ static int evsel__init_tp_ptr_field(struct evsel *evsel, struct tp_field *field,
 	({ struct syscall_tp *sc = __evsel__syscall_tp(evsel);\
 	   evsel__init_tp_ptr_field(evsel, &sc->name, #name); })
 
-static void evsel__put_and_free_priv(struct evsel *evsel)
+static void evsel__delete_priv(struct evsel *evsel)
 {
 	zfree(&evsel->priv);
-	evsel__put(evsel);
+	evsel__delete(evsel);
 }
 
 static int evsel__init_syscall_tp(struct evsel *evsel)
@@ -532,7 +532,7 @@ static struct evsel *perf_evsel__raw_syscall_newtp(const char *direction, void *
 	return evsel;
 
 out_delete:
-	evsel__put_and_free_priv(evsel);
+	evsel__delete_priv(evsel);
 	return NULL;
 }
 
@@ -2006,7 +2006,7 @@ static int trace__symbols_init(struct trace *trace, int argc, const char **argv,
 		goto out;
 
 	err = __machine__synthesize_threads(trace->host, &trace->tool, &trace->opts.target,
-					    evlist__core(evlist)->threads, trace__tool_process,
+					    evlist->core.threads, trace__tool_process,
 					    /*needs_mmap=*/callchain_param.enabled,
 					    /*mmap_data=*/false,
 					    /*nr_threads_synthesize=*/1);
@@ -3183,22 +3183,6 @@ static void bpf_output__fprintf(struct trace *trace,
 	++trace->nr_events_printed;
 }
 
-static unsigned char bitmap_byte(const unsigned long *mask, int byte_idx)
-{
-	unsigned char b_val = 0;
-	int bit_in_byte;
-
-	for (bit_in_byte = 0; bit_in_byte < 8; bit_in_byte++) {
-		int b_idx = byte_idx * 8 + bit_in_byte;
-		int host_w_idx = b_idx / BITS_PER_LONG;
-		int host_bit_in_word = b_idx % BITS_PER_LONG;
-
-		if (mask[host_w_idx] & (1UL << host_bit_in_word))
-			b_val |= (1 << bit_in_byte);
-	}
-	return b_val;
-}
-
 static size_t trace__fprintf_tp_fields(struct trace *trace, struct evsel *evsel, struct perf_sample *sample,
 				       struct thread *thread, void *augmented_args, int augmented_args_size)
 {
@@ -3229,54 +3213,17 @@ static size_t trace__fprintf_tp_fields(struct trace *trace, struct evsel *evsel,
 		syscall_arg.len = 0;
 		syscall_arg.fmt = arg;
 		if (field->flags & TEP_FIELD_IS_ARRAY) {
-			void *ptr = format_field__get_raw_data(field, sample,
-							       evsel->needs_swap,
-							       &syscall_arg.len);
+			int offset = field->offset;
 
-			if (!ptr) {
-				pr_err("Problem processing %s field, skipping...\n", field->name);
-				continue;
-			}
-			val = (uintptr_t)ptr;
-		} else if ((field->flags & TEP_FIELD_IS_DYNAMIC) &&
-			   strstr(field->type, "cpumask")) {
-			unsigned long *mask = format_field__get_cpumask(field, sample,
-									evsel->needs_swap,
-									&syscall_arg.len);
-
-			if (!mask) {
-				pr_err("Problem processing %s field, skipping...\n", field->name);
-				continue;
+			if (field->flags & TEP_FIELD_IS_DYNAMIC) {
+				offset = format_field__intval(field, sample, evsel->needs_swap);
+				syscall_arg.len = offset >> 16;
+				offset &= 0xffff;
+				if (tep_field_is_relative(field->flags))
+					offset += field->offset + field->size;
 			}
 
-			printed += scnprintf(bf + printed, size - printed, "%s", printed ? ", " : "");
-			if (trace->show_arg_names)
-				printed += scnprintf(bf + printed, size - printed, "%s: ", field->name);
-
-			if (syscall_arg.len == 0) {
-				printed += scnprintf(bf + printed, size - printed, "0");
-			} else {
-				int i;
-				bool skip_zero = true;
-
-				printed += scnprintf(bf + printed, size - printed, "0x");
-				/* Print bytes from most significant to least significant */
-				for (i = syscall_arg.len - 1; i >= 0; i--) {
-					unsigned char b_val = bitmap_byte(mask, i);
-
-					if (skip_zero && b_val == 0 && i > 0)
-						continue;
-
-					if (skip_zero) {
-						printed += scnprintf(bf + printed, size - printed, "%x", b_val);
-						skip_zero = false;
-					} else {
-						printed += scnprintf(bf + printed, size - printed, "%02x", b_val);
-					}
-				}
-			}
-			free(mask);
-			continue;
+			val = (uintptr_t)(sample->raw_data + offset);
 		} else
 			val = format_field__intval(field, sample, evsel->needs_swap);
 		/*
@@ -3636,7 +3583,7 @@ static bool evlist__add_vfs_getname(struct evlist *evlist)
 
 		list_del_init(&evsel->core.node);
 		evsel->evlist = NULL;
-		evsel__put(evsel);
+		evsel__delete(evsel);
 	}
 
 	return found;
@@ -3750,9 +3697,9 @@ out:
 	return ret;
 
 out_delete_sys_exit:
-	evsel__put_and_free_priv(sys_exit);
+	evsel__delete_priv(sys_exit);
 out_delete_sys_enter:
-	evsel__put_and_free_priv(sys_enter);
+	evsel__delete_priv(sys_enter);
 	goto out;
 }
 
@@ -4217,7 +4164,7 @@ static int trace__set_filter_pids(struct trace *trace)
 			err = augmented_syscalls__set_filter_pids(trace->filter_pids.nr,
 						       trace->filter_pids.entries);
 		}
-	} else if (perf_thread_map__pid(evlist__core(trace->evlist)->threads, 0) == -1) {
+	} else if (perf_thread_map__pid(trace->evlist->core.threads, 0) == -1) {
 		err = trace__set_filter_loop_pids(trace);
 	}
 
@@ -4440,7 +4387,7 @@ static int trace__run(struct trace *trace, int argc, const char **argv)
 
 	if (trace->summary_bpf) {
 		if (trace_prepare_bpf_summary(trace->summary_mode) < 0)
-			goto out_put_evlist;
+			goto out_delete_evlist;
 
 		if (trace->summary_only)
 			goto create_maps;
@@ -4508,19 +4455,19 @@ create_maps:
 	err = evlist__create_maps(evlist, &trace->opts.target);
 	if (err < 0) {
 		fprintf(trace->output, "Problems parsing the target to trace, check your options!\n");
-		goto out_put_evlist;
+		goto out_delete_evlist;
 	}
 
 	err = trace__symbols_init(trace, argc, argv, evlist);
 	if (err < 0) {
 		fprintf(trace->output, "Problems initializing symbol libraries!\n");
-		goto out_put_evlist;
+		goto out_delete_evlist;
 	}
 
 	if (trace->summary_mode == SUMMARY__BY_TOTAL && !trace->summary_bpf) {
 		trace->syscall_stats = alloc_syscall_stats();
 		if (!trace->syscall_stats)
-			goto out_put_evlist;
+			goto out_delete_evlist;
 	}
 
 	evlist__config(evlist, &trace->opts, &callchain_param);
@@ -4529,9 +4476,9 @@ create_maps:
 		err = evlist__prepare_workload(evlist, &trace->opts.target, argv, false, NULL);
 		if (err < 0) {
 			fprintf(trace->output, "Couldn't run the workload!\n");
-			goto out_put_evlist;
+			goto out_delete_evlist;
 		}
-		workload_pid = evlist__workload_pid(evlist);
+		workload_pid = evlist->workload.pid;
 	}
 
 	err = evlist__open(evlist);
@@ -4577,13 +4524,13 @@ create_maps:
 
 	err = trace__expand_filters(trace, &evsel);
 	if (err)
-		goto out_put_evlist;
+		goto out_delete_evlist;
 	err = evlist__apply_filters(evlist, &evsel, &trace->opts.target);
 	if (err < 0)
 		goto out_error_apply_filters;
 
 	if (!trace->summary_only || !trace->summary_bpf) {
-		err = evlist__do_mmap(evlist, trace->opts.mmap_pages);
+		err = evlist__mmap(evlist, trace->opts.mmap_pages);
 		if (err < 0)
 			goto out_error_mmap;
 	}
@@ -4602,8 +4549,8 @@ create_maps:
 	if (trace->summary_bpf)
 		trace_start_bpf_summary();
 
-	trace->multiple_threads = perf_thread_map__pid(evlist__core(evlist)->threads, 0) == -1 ||
-		perf_thread_map__nr(evlist__core(evlist)->threads) > 1 ||
+	trace->multiple_threads = perf_thread_map__pid(evlist->core.threads, 0) == -1 ||
+		perf_thread_map__nr(evlist->core.threads) > 1 ||
 		evlist__first(evlist)->core.attr.inherit;
 
 	/*
@@ -4620,11 +4567,11 @@ create_maps:
 again:
 	before = trace->nr_events;
 
-	for (i = 0; i < evlist__core(evlist)->nr_mmaps; i++) {
+	for (i = 0; i < evlist->core.nr_mmaps; i++) {
 		union perf_event *event;
 		struct mmap *md;
 
-		md = &evlist__mmap(evlist)[i];
+		md = &evlist->mmap[i];
 		if (perf_mmap__read_init(&md->core) < 0)
 			continue;
 
@@ -4694,12 +4641,12 @@ out_disable:
 		}
 	}
 
-out_put_evlist:
+out_delete_evlist:
 	trace_cleanup_bpf_summary();
 	delete_syscall_stats(trace->syscall_stats);
 	trace__symbols__exit(trace);
 	evlist__free_syscall_tp_fields(evlist);
-	evlist__put(evlist);
+	evlist__delete(evlist);
 	cgroup__put(trace->cgroup);
 	trace->evlist = NULL;
 	trace->live = false;
@@ -4724,21 +4671,21 @@ out_error_open:
 
 out_error:
 	fprintf(trace->output, "%s\n", errbuf);
-	goto out_put_evlist;
+	goto out_delete_evlist;
 
 out_error_apply_filters:
 	fprintf(trace->output,
 		"Failed to set filter \"%s\" on event %s: %m\n",
 		evsel->filter, evsel__name(evsel));
-	goto out_put_evlist;
+	goto out_delete_evlist;
 }
 out_error_mem:
 	fprintf(trace->output, "Not enough memory to run!\n");
-	goto out_put_evlist;
+	goto out_delete_evlist;
 
 out_errno:
 	fprintf(trace->output, "%m\n");
-	goto out_put_evlist;
+	goto out_delete_evlist;
 }
 
 static int trace__replay(struct trace *trace)
@@ -5324,7 +5271,7 @@ static int trace__parse_cgroups(const struct option *opt, const char *str, int u
 {
 	struct trace *trace = opt->value;
 
-	if (!list_empty(&evlist__core(trace->evlist)->entries)) {
+	if (!list_empty(&trace->evlist->core.entries)) {
 		struct option o = {
 			.value = &trace->evlist,
 		};
@@ -5409,7 +5356,7 @@ static void trace__exit(struct trace *trace)
 		zfree(&trace->syscalls.table);
 	}
 	zfree(&trace->perfconfig_events);
-	evlist__put(trace->evlist);
+	evlist__delete(trace->evlist);
 	trace->evlist = NULL;
 	ordered_events__free(&trace->oe.data);
 #ifdef HAVE_LIBBPF_SUPPORT
@@ -5590,7 +5537,7 @@ int cmd_trace(int argc, const char **argv)
 	 * .perfconfig trace.add_events, and filter those out.
 	 */
 	if (!trace.trace_syscalls && !trace.trace_pgfaults &&
-	    evlist__nr_entries(trace.evlist) == 0 /* Was --events used? */) {
+	    trace.evlist->core.nr_entries == 0 /* Was --events used? */) {
 		trace.trace_syscalls = true;
 	}
 	/*
@@ -5673,7 +5620,7 @@ skip_augmentation:
 		symbol_conf.use_callchain = true;
 	}
 
-	if (evlist__nr_entries(trace.evlist) > 0) {
+	if (trace.evlist->core.nr_entries > 0) {
 		bool use_btf = false;
 
 		evlist__set_default_evsel_handler(trace.evlist, trace__event_handler);

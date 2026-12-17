@@ -1381,7 +1381,6 @@ static loff_t cifs_remap_file_range(struct file *src_file, loff_t off,
 	 * server could even support copy of range where source = target
 	 */
 	lock_two_nondirectories(target_inode, src_inode);
-	filemap_invalidate_lock(target_inode->i_mapping);
 
 	if (len == 0) {
 		loff_t src_size = i_size_read(src_inode);
@@ -1437,15 +1436,9 @@ static loff_t cifs_remap_file_range(struct file *src_file, loff_t off,
 	i_size = target_inode->i_size;
 	spin_unlock(&target_inode->i_lock);
 
-	/*
-	 * Discard all the folios that overlap the destination region.  Start at
-	 * the old EOF when extending so the folio straddling it, which may hold
-	 * data written past EOF through an mmap, is dropped too.
-	 */
+	/* Discard all the folios that overlap the destination region. */
 	cifs_dbg(FYI, "about to discard pages %llx-%llx\n", fstart, fend);
-	truncate_inode_pages_range(&target_inode->i_data,
-				   min(fstart, i_size), fend);
-	netfs_wait_for_outstanding_io(target_inode);
+	truncate_inode_pages_range(&target_inode->i_data, fstart, fend);
 
 	fscache_invalidate(cifs_inode_cookie(target_inode), NULL, i_size, 0);
 
@@ -1480,15 +1473,10 @@ static loff_t cifs_remap_file_range(struct file *src_file, loff_t off,
 		}
 	}
 
-	/*
-	 * On success, duplicate_extents already updated the target inode attrs
-	 * or marked them stale if the refresh failed.  On failure, mark attrs
-	 * stale because EOF may have changed before the clone failed.
-	 */
-	if (rc)
-		CIFS_I(target_inode)->time = 0;
+	/* force revalidate of size and timestamps of target file now
+	   that target is updated on the server */
+	CIFS_I(target_inode)->time = 0;
 unlock:
-	filemap_invalidate_unlock(target_inode->i_mapping);
 	/* although unlocking in the reverse order from locking is not
 	   strictly necessary here it is a little cleaner to be consistent */
 	unlock_two_nondirectories(src_inode, target_inode);
@@ -1511,9 +1499,6 @@ ssize_t cifs_file_copychunk_range(unsigned int xid,
 	struct cifs_tcon *src_tcon;
 	struct cifs_tcon *target_tcon;
 	ssize_t rc;
-
-	if (len == 0)
-		return 0;
 
 	cifs_dbg(FYI, "copychunk range\n");
 
@@ -1544,7 +1529,6 @@ ssize_t cifs_file_copychunk_range(unsigned int xid,
 	 * server could even support copy of range where source = target
 	 */
 	lock_two_nondirectories(target_inode, src_inode);
-	filemap_invalidate_lock(target_inode->i_mapping);
 
 	cifs_dbg(FYI, "about to flush pages\n");
 
@@ -1566,28 +1550,10 @@ ssize_t cifs_file_copychunk_range(unsigned int xid,
 	/* Flush and invalidate all the folios in the destination region.  If
 	 * the copy was successful, then some of the flush is extra overhead,
 	 * but we need to allow for the copy failing in some way (eg. ENOSPC).
-	 *
-	 * Start at the old EOF when extending so the folio straddling it, which
-	 * may hold data written past EOF through an mmap, is dropped too.
 	 */
-	if (target_inode->i_mapping->nrpages) {
-		loff_t fstart = min(destoff, i_size_read(target_inode));
-		loff_t fend = destoff + len - 1;
-
-		unmap_mapping_pages(target_inode->i_mapping,
-				    fstart >> PAGE_SHIFT,
-				    (fend >> PAGE_SHIFT) -
-				    (fstart >> PAGE_SHIFT) + 1,
-				    false);
-		rc = filemap_write_and_wait_range(target_inode->i_mapping,
-						  fstart, fend);
-		if (rc)
-			goto unlock;
-		invalidate_inode_pages2_range(target_inode->i_mapping,
-					      fstart >> PAGE_SHIFT,
-					      fend >> PAGE_SHIFT);
-	}
-	netfs_wait_for_outstanding_io(target_inode);
+	rc = filemap_invalidate_inode(target_inode, true, destoff, destoff + len - 1);
+	if (rc)
+		goto unlock;
 
 	fscache_invalidate(cifs_inode_cookie(target_inode), NULL,
 			   i_size_read(target_inode), 0);
@@ -1619,7 +1585,6 @@ ssize_t cifs_file_copychunk_range(unsigned int xid,
 	CIFS_I(target_inode)->time = 0;
 
 unlock:
-	filemap_invalidate_unlock(target_inode->i_mapping);
 	/* although unlocking in the reverse order from locking is not
 	 * strictly necessary here it is a little cleaner to be consistent
 	 */
@@ -1988,6 +1953,7 @@ init_cifs(void)
 	if (rc)
 		return rc;
 
+	cifs_proc_init();
 	INIT_LIST_HEAD(&cifs_tcp_ses_list);
 /*
  *  Initialize Global counters
@@ -2036,8 +2002,10 @@ init_cifs(void)
 	cifsiod_wq = alloc_workqueue("cifsiod",
 				     WQ_FREEZABLE | WQ_MEM_RECLAIM | WQ_PERCPU,
 				     0);
-	if (!cifsiod_wq)
-		return -ENOMEM;
+	if (!cifsiod_wq) {
+		rc = -ENOMEM;
+		goto out_clean_proc;
+	}
 
 	/*
 	 * Consider in future setting limit!=0 maybe to min(num_of_cores - 1, 3)
@@ -2128,22 +2096,19 @@ init_cifs(void)
 	if (rc)
 		goto out_cifs_swn_init;
 
-	cifs_proc_init();
-
 	rc = register_filesystem(&cifs_fs_type);
 	if (rc)
-		goto out_clean_proc;
+		goto out_init_cifs_idmap;
 
 	rc = register_filesystem(&smb3_fs_type);
 	if (rc) {
 		unregister_filesystem(&cifs_fs_type);
-		goto out_clean_proc;
+		goto out_init_cifs_idmap;
 	}
 
 	return 0;
 
-out_clean_proc:
-	cifs_proc_clean();
+out_init_cifs_idmap:
 	exit_cifs_idmap();
 out_cifs_swn_init:
 #ifdef CONFIG_CIFS_SWN_UPCALL
@@ -2179,6 +2144,8 @@ out_destroy_decrypt_wq:
 	destroy_workqueue(decrypt_wq);
 out_destroy_cifsiod_wq:
 	destroy_workqueue(cifsiod_wq);
+out_clean_proc:
+	cifs_proc_clean();
 	return rc;
 }
 
@@ -2188,7 +2155,6 @@ exit_cifs(void)
 	cifs_dbg(NOISY, "exit_smb3\n");
 	unregister_filesystem(&cifs_fs_type);
 	unregister_filesystem(&smb3_fs_type);
-	cifs_proc_clean();
 	cifs_release_automount_timer();
 	exit_cifs_idmap();
 #ifdef CONFIG_CIFS_SWN_UPCALL
@@ -2211,6 +2177,7 @@ exit_cifs(void)
 	destroy_workqueue(serverclose_wq);
 	destroy_workqueue(cfid_put_wq);
 	destroy_workqueue(cifsiod_wq);
+	cifs_proc_clean();
 }
 
 MODULE_AUTHOR("Steve French");

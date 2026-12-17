@@ -23,7 +23,6 @@
 #include <linux/mmdebug.h>
 #include <linux/sched/signal.h>
 #include <linux/rmap.h>
-#include <linux/rcupdate.h>
 #include <linux/string_choices.h>
 #include <linux/string_helpers.h>
 #include <linux/swap.h>
@@ -2014,15 +2013,6 @@ retry:
 		struct hstate *h = folio_hstate(folio);
 		bool adjust_surplus = false;
 
-		/*
-		 * remove_hugetlb_folio()/update_and_free_hugetlb_folio() bail
-		 * for gigantic hstates without runtime support, so dissolving one
-		 * here would leave it on the free list and, on vmemmap restore
-		 * failure, the add_hugetlb_folio() rollback corrupts that list.
-		 */
-		if (hstate_is_gigantic_no_runtime(h))
-			goto out;
-
 		if (!available_huge_pages(h))
 			goto out;
 
@@ -2242,11 +2232,6 @@ struct folio *alloc_hugetlb_folio_reserve(struct hstate *h, int preferred_nid,
 		h->resv_huge_pages--;
 
 	spin_unlock_irq(&hugetlb_lock);
-
-	if (folio)
-		lruvec_stat_mod_folio(folio, NR_HUGETLB,
-				      folio_nr_pages(folio));
-
 	return folio;
 }
 
@@ -2254,30 +2239,24 @@ struct folio *alloc_hugetlb_folio_reserve(struct hstate *h, int preferred_nid,
 struct folio *alloc_hugetlb_folio_nodemask(struct hstate *h, int preferred_nid,
 		nodemask_t *nmask, gfp_t gfp_mask, bool allow_alloc_fallback)
 {
-	struct folio *folio = NULL;
-
 	spin_lock_irq(&hugetlb_lock);
-	if (available_huge_pages(h))
+	if (available_huge_pages(h)) {
+		struct folio *folio;
+
 		folio = dequeue_hugetlb_folio_nodemask(h, gfp_mask,
 						preferred_nid, nmask);
+		if (folio) {
+			spin_unlock_irq(&hugetlb_lock);
+			return folio;
+		}
+	}
 	spin_unlock_irq(&hugetlb_lock);
 
-	if (!folio) {
-		/*
-		 * We cannot fallback to other nodes, as we could break the
-		 * per-node pool.
-		 */
-		if (!allow_alloc_fallback)
-			gfp_mask |= __GFP_THISNODE;
+	/* We cannot fallback to other nodes, as we could break the per-node pool. */
+	if (!allow_alloc_fallback)
+		gfp_mask |= __GFP_THISNODE;
 
-		folio = alloc_migrate_hugetlb_folio(h, gfp_mask, preferred_nid,
-						    nmask);
-	}
-
-	if (folio)
-		lruvec_stat_mod_folio(folio, NR_HUGETLB, folio_nr_pages(folio));
-
-	return folio;
+	return alloc_migrate_hugetlb_folio(h, gfp_mask, preferred_nid, nmask);
 }
 
 static nodemask_t *policy_mbind_nodemask(gfp_t gfp)
@@ -3046,7 +3025,7 @@ struct folio *alloc_hugetlb_folio(struct vm_area_struct *vma,
 		}
 	}
 
-	ret = mem_cgroup_charge_hugetlb(folio, vma->vm_mm, gfp);
+	ret = mem_cgroup_charge_hugetlb(folio, gfp);
 	/*
 	 * Unconditionally increment NR_HUGETLB here. If it turns out that
 	 * mem_cgroup_charge_hugetlb failed, then immediately free the page and
@@ -3055,8 +3034,8 @@ struct folio *alloc_hugetlb_folio(struct vm_area_struct *vma,
 	lruvec_stat_mod_folio(folio, NR_HUGETLB, pages_per_huge_page(h));
 
 	if (ret == -ENOMEM) {
-		folio_put(folio);
-		return ERR_PTR(-ENOSPC);
+		free_huge_folio(folio);
+		return ERR_PTR(-ENOMEM);
 	}
 
 	return folio;
@@ -4884,8 +4863,8 @@ hugetlb_install_folio(struct vm_area_struct *vma, pte_t *ptep, unsigned long add
 
 	__folio_mark_uptodate(new_folio);
 	hugetlb_add_new_anon_rmap(new_folio, vma, addr);
-	if (userfaultfd_wp(vma) && huge_pte_uffd(old))
-		newpte = huge_pte_mkuffd(newpte);
+	if (userfaultfd_wp(vma) && huge_pte_uffd_wp(old))
+		newpte = huge_pte_mkuffd_wp(newpte);
 	set_huge_pte_at(vma->vm_mm, addr, ptep, newpte, sz);
 	hugetlb_count_add(pages_per_huge_page(hstate_vma(vma)), vma->vm_mm);
 	folio_set_hugetlb_migratable(new_folio);
@@ -4966,7 +4945,7 @@ again:
 			 */
 			set_huge_pte_at(dst, addr, dst_pte, entry, sz);
 		} else if (unlikely(softleaf_is_migration(softleaf))) {
-			bool uffd = pte_swp_uffd(entry);
+			bool uffd_wp = pte_swp_uffd_wp(entry);
 
 			if (!softleaf_is_migration_read(softleaf) && cow) {
 				/*
@@ -4976,12 +4955,12 @@ again:
 				softleaf = make_readable_migration_entry(
 							swp_offset(softleaf));
 				entry = swp_entry_to_pte(softleaf);
-				if (userfaultfd_wp(src_vma) && uffd)
-					entry = pte_swp_mkuffd(entry);
+				if (userfaultfd_wp(src_vma) && uffd_wp)
+					entry = pte_swp_mkuffd_wp(entry);
 				set_huge_pte_at(src, addr, src_pte, entry, sz);
 			}
 			if (!userfaultfd_wp(dst_vma))
-				entry = pte_swp_clear_uffd(entry);
+				entry = pte_swp_clear_uffd_wp(entry);
 			set_huge_pte_at(dst, addr, dst_pte, entry, sz);
 		} else if (unlikely(pte_is_marker(entry))) {
 			const pte_marker marker = copy_pte_marker(softleaf, dst_vma);
@@ -5058,7 +5037,7 @@ again:
 			}
 
 			if (!userfaultfd_wp(dst_vma))
-				entry = huge_pte_clear_uffd(entry);
+				entry = huge_pte_clear_uffd_wp(entry);
 
 			set_huge_pte_at(dst, addr, dst_pte, entry, sz);
 			hugetlb_count_add(npages, dst);
@@ -5106,9 +5085,9 @@ static void move_huge_pte(struct vm_area_struct *vma, unsigned long old_addr,
 	} else {
 		if (need_clear_uffd_wp) {
 			if (pte_present(pte))
-				pte = huge_pte_clear_uffd(pte);
+				pte = huge_pte_clear_uffd_wp(pte);
 			else
-				pte = pte_swp_clear_uffd(pte);
+				pte = pte_swp_clear_uffd_wp(pte);
 		}
 		set_huge_pte_at(mm, new_addr, dst_pte, pte, sz);
 	}
@@ -5149,21 +5128,18 @@ int move_hugetlb_page_tables(struct vm_area_struct *vma,
 	hugetlb_vma_lock_write(vma);
 	i_mmap_lock_write(mapping);
 	for (; old_addr < old_end; old_addr += sz, new_addr += sz) {
-		const unsigned long offset_to_last_entry =
-			(old_addr | last_addr_mask) - old_addr;
-
 		src_pte = hugetlb_walk(vma, old_addr, sz);
 		if (!src_pte) {
-			old_addr += offset_to_last_entry;
-			new_addr += offset_to_last_entry;
+			old_addr |= last_addr_mask;
+			new_addr |= last_addr_mask;
 			continue;
 		}
 		if (huge_pte_none(huge_ptep_get(mm, old_addr, src_pte)))
 			continue;
 
 		if (huge_pmd_unshare(&tlb, vma, old_addr, src_pte)) {
-			old_addr += offset_to_last_entry;
-			new_addr += offset_to_last_entry;
+			old_addr |= last_addr_mask;
+			new_addr |= last_addr_mask;
 			continue;
 		}
 
@@ -5246,7 +5222,7 @@ void __unmap_hugepage_range(struct mmu_gather *tlb, struct vm_area_struct *vma,
 			 * drop the uffd-wp bit in this zap, then replace the
 			 * pte with a marker.
 			 */
-			if (userfaultfd_wp(vma) && pte_swp_uffd_any(pte) &&
+			if (pte_swp_uffd_wp_any(pte) &&
 			    !(zap_flags & ZAP_FLAG_DROP_MARKER))
 				set_huge_pte_at(mm, address, ptep,
 						make_pte_marker(PTE_MARKER_UFFD_WP),
@@ -5282,7 +5258,7 @@ void __unmap_hugepage_range(struct mmu_gather *tlb, struct vm_area_struct *vma,
 		if (huge_pte_dirty(pte))
 			folio_mark_dirty(folio);
 		/* Leave a uffd-wp pte marker if needed */
-		if (userfaultfd_wp(vma) && huge_pte_uffd(pte) &&
+		if (huge_pte_uffd_wp(pte) &&
 		    !(zap_flags & ZAP_FLAG_DROP_MARKER))
 			set_huge_pte_at(mm, address, ptep,
 					make_pte_marker(PTE_MARKER_UFFD_WP),
@@ -5489,7 +5465,7 @@ static vm_fault_t hugetlb_wp(struct vm_fault *vmf)
 	 * can trigger this, because hugetlb_fault() will always resolve
 	 * uffd-wp bit first.
 	 */
-	if (!unshare && huge_pte_uffd(pte))
+	if (!unshare && huge_pte_uffd_wp(pte))
 		return 0;
 
 	/* Let's take out MAP_SHARED mappings first. */
@@ -5633,8 +5609,8 @@ retry_avoidcopy:
 		huge_ptep_clear_flush(vma, vmf->address, vmf->pte);
 		hugetlb_remove_rmap(old_folio);
 		hugetlb_add_new_anon_rmap(new_folio, vma, vmf->address);
-		if (huge_pte_uffd(pte))
-			newpte = huge_pte_mkuffd(newpte);
+		if (huge_pte_uffd_wp(pte))
+			newpte = huge_pte_mkuffd_wp(newpte);
 		set_huge_pte_at(mm, vmf->address, vmf->pte, newpte,
 				huge_page_size(h));
 		folio_set_hugetlb_migratable(new_folio);
@@ -5910,12 +5886,9 @@ static vm_fault_t hugetlb_no_page(struct address_space *mapping,
 	/*
 	 * If this pte was previously wr-protected, keep it wr-protected even
 	 * if populated.
-	 *
-	 * TODO: fix all cases where uffd-wp markers remain in VMAs that are no
-	 * longer registered with uffd.
 	 */
-	if (unlikely(userfaultfd_wp(vma) && pte_is_uffd_wp_marker(vmf->orig_pte)))
-		new_pte = huge_pte_mkuffd(new_pte);
+	if (unlikely(pte_is_uffd_wp_marker(vmf->orig_pte)))
+		new_pte = huge_pte_mkuffd_wp(new_pte);
 	set_huge_pte_at(mm, vmf->address, vmf->pte, new_pte, huge_page_size(h));
 
 	hugetlb_count_add(pages_per_huge_page(h), mm);
@@ -5932,6 +5905,8 @@ static vm_fault_t hugetlb_no_page(struct address_space *mapping,
 		ret = hugetlb_wp(vmf);
 	}
 
+	spin_unlock(vmf->ptl);
+
 	/*
 	 * Only set hugetlb_migratable in newly allocated pages.  Existing pages
 	 * found in the pagecache may not have hugetlb_migratable if they have
@@ -5942,12 +5917,6 @@ static vm_fault_t hugetlb_no_page(struct address_space *mapping,
 
 	if (folio_locked)
 		folio_unlock(folio);
-
-	/*
-	 * Hold the PTL until we're done with the folio: the page table owns the
-	 * folio reference now.
-	 */
-	spin_unlock(vmf->ptl);
 out:
 	hugetlb_vma_unlock_read(vma);
 
@@ -6117,20 +6086,16 @@ vm_fault_t hugetlb_fault(struct mm_struct *mm, struct vm_area_struct *vma,
 		goto out_ptl;
 
 	/* Handle userfault-wp first, before trying to lock more pages */
-	if (huge_pte_uffd(huge_ptep_get(mm, vmf.address, vmf.pte)) &&
+	if (userfaultfd_wp(vma) && huge_pte_uffd_wp(huge_ptep_get(mm, vmf.address, vmf.pte)) &&
 	    (flags & FAULT_FLAG_WRITE) && !huge_pte_write(vmf.orig_pte)) {
-		if (userfaultfd_wp(vma) && !userfaultfd_wp_async(vma)) {
+		if (!userfaultfd_wp_async(vma)) {
 			spin_unlock(vmf.ptl);
 			hugetlb_vma_unlock_read(vma);
 			mutex_unlock(&hugetlb_fault_mutex_table[hash]);
 			return handle_userfault(&vmf, VM_UFFD_WP);
 		}
 
-		/*
-		 * TODO: fix all cases where uffd PTE bits remain in VMAs that
-		 * are no longer registered with uffd.
-		 */
-		vmf.orig_pte = huge_pte_clear_uffd(vmf.orig_pte);
+		vmf.orig_pte = huge_pte_clear_uffd_wp(vmf.orig_pte);
 		set_huge_pte_at(mm, vmf.address, vmf.pte, vmf.orig_pte,
 				huge_page_size(hstate_vma(vma)));
 		/* Fallthrough to CoW */
@@ -6415,7 +6380,7 @@ int hugetlb_mfill_atomic_pte(pte_t *dst_pte,
 	_dst_pte = pte_mkyoung(_dst_pte);
 
 	if (wp_enabled)
-		_dst_pte = huge_pte_mkuffd(_dst_pte);
+		_dst_pte = huge_pte_mkuffd_wp(_dst_pte);
 
 	set_huge_pte_at(dst_mm, dst_addr, dst_pte, _dst_pte, size);
 
@@ -6424,16 +6389,11 @@ int hugetlb_mfill_atomic_pte(pte_t *dst_pte,
 	/* No need to invalidate - it was non-present before */
 	update_mmu_cache(dst_vma, dst_addr, dst_pte);
 
+	spin_unlock(ptl);
 	if (!is_continue)
 		folio_set_hugetlb_migratable(folio);
 	if (vm_shared || is_continue)
 		folio_unlock(folio);
-
-	/*
-	 * Hold the PTL until we're done with the folio: the page table owns the
-	 * folio reference now.
-	 */
-	spin_unlock(ptl);
 	ret = 0;
 out:
 	return ret;
@@ -6544,9 +6504,9 @@ long hugetlb_change_protection(struct vm_area_struct *vma,
 			}
 
 			if (uffd_wp)
-				newpte = pte_swp_mkuffd(newpte);
+				newpte = pte_swp_mkuffd_wp(newpte);
 			else if (uffd_wp_resolve)
-				newpte = pte_swp_clear_uffd(newpte);
+				newpte = pte_swp_clear_uffd_wp(newpte);
 			if (!pte_same(pte, newpte))
 				set_huge_pte_at(mm, address, ptep, newpte, psize);
 		} else if (unlikely(pte_is_marker(pte))) {
@@ -6567,9 +6527,9 @@ long hugetlb_change_protection(struct vm_area_struct *vma,
 			pte = huge_pte_modify(old_pte, newprot);
 			pte = arch_make_huge_pte(pte, shift, vma->vm_flags);
 			if (uffd_wp)
-				pte = huge_pte_mkuffd(pte);
+				pte = huge_pte_mkuffd_wp(pte);
 			else if (uffd_wp_resolve)
-				pte = huge_pte_clear_uffd(pte);
+				pte = huge_pte_clear_uffd_wp(pte);
 			huge_ptep_modify_prot_commit(vma, address, ptep, old_pte, pte);
 			pages++;
 			tlb_remove_huge_tlb_entry(h, &tlb, ptep, address);
@@ -6757,15 +6717,6 @@ long hugetlb_reserve_pages(struct inode *inode,
 
 out_put_pages:
 	spool_resv = chg - gbl_reserve;
-	/* Restore used_hpages for pages that failed global reservation */
-	if (gbl_reserve && spool) {
-		unsigned long flags;
-
-		spin_lock_irqsave(&spool->lock, flags);
-		if (spool->max_hpages != -1)
-			spool->used_hpages -= gbl_reserve;
-		unlock_or_release_subpool(spool, flags);
-	}
 	if (spool_resv) {
 		/* put sub pool's reservation back, chg - gbl_reserve */
 		gbl_resv = hugepage_subpool_put_pages(spool, spool_resv);
@@ -6774,6 +6725,15 @@ out_put_pages:
 		 * return to hstate.
 		 */
 		hugetlb_acct_memory(h, -gbl_resv);
+	}
+	/* Restore used_hpages for pages that failed global reservation */
+	if (gbl_reserve && spool) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&spool->lock, flags);
+		if (spool->max_hpages != -1)
+			spool->used_hpages -= gbl_reserve;
+		unlock_or_release_subpool(spool, flags);
 	}
 out_uncharge_cgroup:
 	hugetlb_cgroup_uncharge_cgroup_rsvd(hstate_index(h),
@@ -7250,36 +7210,11 @@ void folio_putback_hugetlb(struct folio *folio)
 	folio_put(folio);
 }
 
-static void move_hugetlb_lruvec_stat(struct folio *old_folio,
-				     struct folio *new_folio)
-{
-	struct mem_cgroup *memcg;
-	long nr_pages = folio_nr_pages(old_folio);
-	int old_nid = folio_nid(old_folio);
-	int new_nid = folio_nid(new_folio);
-
-	if (old_nid == new_nid)
-		return;
-
-	guard(rcu)();
-
-	memcg = folio_memcg(new_folio);
-	if (!memcg)
-		return;
-
-	mod_memcg_lruvec_state(mem_cgroup_lruvec(memcg, NODE_DATA(old_nid)),
-			       NR_HUGETLB, -nr_pages);
-	mod_memcg_lruvec_state(mem_cgroup_lruvec(memcg, NODE_DATA(new_nid)),
-			       NR_HUGETLB, nr_pages);
-}
-
-void move_hugetlb_state(struct folio *old_folio, struct folio *new_folio,
-			enum migrate_reason reason)
+void move_hugetlb_state(struct folio *old_folio, struct folio *new_folio, int reason)
 {
 	struct hstate *h = folio_hstate(old_folio);
 
 	hugetlb_cgroup_migrate(old_folio, new_folio);
-	move_hugetlb_lruvec_stat(old_folio, new_folio);
 	folio_set_owner_migrate_reason(new_folio, reason);
 
 	/*
@@ -7409,15 +7344,6 @@ void hugetlb_unshare_all_pmds(struct vm_area_struct *vma)
  */
 void fixup_hugetlb_reservations(struct vm_area_struct *vma)
 {
-	if (!is_vm_hugetlb_page(vma))
-		return;
-
-	/*
-	 * Rmap walks might still find this VMA and take the lock
-	 * inside the reservation map for __vma_private_lock(). Don't clear
-	 * the reservation map while that is possible.
-	 */
-	i_mmap_lock_write(vma->vm_file->f_mapping);
-	clear_vma_resv_huge_pages(vma);
-	i_mmap_unlock_write(vma->vm_file->f_mapping);
+	if (is_vm_hugetlb_page(vma))
+		clear_vma_resv_huge_pages(vma);
 }

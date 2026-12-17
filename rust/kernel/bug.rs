@@ -85,18 +85,15 @@ macro_rules! warn_flags {
     ($file:expr, $flags:expr) => {
         if false {
             _ = $file;
-            _ = $flags;
         }
 
-        // SAFETY:
-        // - The file name is a null-terminated string with `'static` lifetime.
-        // - `TAINT_WARN` is a valid taint number.
-        // - `fmt` can be NULL, and NULL is passed.
+        // SAFETY: It is always safe to call `warn_slowpath_fmt()`
+        // with a valid null-terminated string.
         unsafe {
             $crate::bindings::warn_slowpath_fmt(
                 $crate::str::CStrExt::as_char_ptr($crate::c_str!(::core::file!())),
                 line!() as $crate::ffi::c_int,
-                $crate::bindings::TAINT_WARN,
+                $flags as $crate::ffi::c_uint,
                 ::core::ptr::null(),
             );
         }

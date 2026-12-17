@@ -181,8 +181,8 @@ endif
 ifeq ($(do_dtbs_version),true)
 	# Stamp every built device tree with the build version, so the running
 	# system can report which build its device tree came from. This runs
-	# before dtbs_install so that the installed device trees carry the
-	# stamp. Overlays are stamped too; an overlay's own root properties
+	# before dtbs_install and the FIT image generation so that both carry
+	# the stamp. Overlays are stamped too; an overlay's own root properties
 	# are ignored when it is applied, so this is harmless.
 	set -e; \
 	for dtb in $$(find $(build_dir)/arch/$(build_arch)/boot/dts \
@@ -201,36 +201,19 @@ ifeq ($(do_dtbs),true)
 		INSTALL_DTBS_PATH=$(pkgdir)/usr/lib/firmware/$(abi_release)-$*/device-tree
 endif
 
-ifeq ($(do_dtbs_provenance),true)
-	# Must run after dtbs_install, so the hash covers the device trees
-	# exactly as shipped -- including the $(dtb_version_prop) stamp applied
-	# above.  The capsule build recomputes this from the installed
-	# linux-modules and refuses to build if the two disagree.
-	#
-	# LC_ALL=C throughout: en_US.UTF-8 collation ignores the '-' separator
-	# and orders these filenames differently, which would otherwise make the
-	# value depend on the builder's locale rather than on the device trees.
-	set -e; \
-	dtbdir=$(pkgdir)/usr/lib/firmware/$(abi_release)-$*/device-tree/$(dtb_provenance_vendor); \
-	if [ ! -d "$$dtbdir" ]; then \
-		echo "EE: $$dtbdir not found, cannot record DTB provenance" >&2; \
-		exit 1; \
-	fi; \
-	manifest=$$(mktemp); \
-	( cd "$$dtbdir" && LC_ALL=C sha256sum -- *.dtb *.dtbo 2>/dev/null \
-		| LC_ALL=C sort -k2,2 ) > "$$manifest"; \
-	if [ ! -s "$$manifest" ]; then \
-		echo "EE: no device trees found in $$dtbdir" >&2; \
-		rm -f "$$manifest"; \
-		exit 1; \
-	fi; \
-	install -d $(pkgdir)/usr/lib/modules/$(abi_release)-$*; \
-	sha256sum "$$manifest" | cut -d' ' -f1 \
-		> $(pkgdir)/usr/lib/modules/$(abi_release)-$*/dtb-provenance-sha256; \
-	chmod 644 $(pkgdir)/usr/lib/modules/$(abi_release)-$*/dtb-provenance-sha256; \
-	echo "I: DTB provenance $$(cat $(pkgdir)/usr/lib/modules/$(abi_release)-$*/dtb-provenance-sha256)" \
-		"over $$(wc -l < "$$manifest") device trees in $(dtb_provenance_vendor)/"; \
-	rm -f "$$manifest"
+ifeq ($(do_fitimage),true)
+	# Generate a FIT image bundling the Qualcomm DTBs. The .its resolves its
+	# /incbin/ paths relative to its own location, so it is placed in the
+	# kernel build directory where the DTBs were built. It also pulls in a
+	# metadata DTB compiled from a DTS shipped in the packaging.
+	$(build_dir)/scripts/dtc/dtc -I dts -O dtb -q \
+		-o $(build_dir)/qcom-metadata.dtb \
+		$(CURDIR)/$(DEBIAN)/fitimage/qcom-metadata.dts
+	cp $(CURDIR)/$(DEBIAN)/fitimage/qcom-next-fitimage.its \
+		$(build_dir)/qcom-next-fitimage.its
+	install -d $(pkgdir)/usr/lib/firmware/$(abi_release)-$*/device-tree/qcom
+	mkimage -f $(build_dir)/qcom-next-fitimage.its \
+		$(pkgdir)/usr/lib/firmware/$(abi_release)-$*/device-tree/qcom/qcom.itb
 endif
 
 ifeq ($(no_dumpfile),)
@@ -416,6 +399,7 @@ endif
 	  ) \
 	)
 
+	$(if $(filter true,$(do_dkms_kgsl)),$(call build_dkms, $(mods_pkg_name)-$*, $(pkgdir)/lib/modules/$(abi_release)-$*/kernel, "", kgsl, kgsl-dkms))
 
 ifeq ($(do_dbgsym_package),true)
 	# Add .gnu_debuglink sections to each stripped .ko

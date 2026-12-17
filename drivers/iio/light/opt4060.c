@@ -713,7 +713,6 @@ static ssize_t opt4060_read_ev_period(struct opt4060_chip *chip, int *val,
 {
 	int ret, pers, fault_count, int_time;
 	u64 uval;
-	u32 rem;
 
 	int_time = opt4060_int_time_reg[chip->int_time][0];
 
@@ -739,8 +738,7 @@ static ssize_t opt4060_read_ev_period(struct opt4060_chip *chip, int *val,
 	}
 
 	uval = mul_u32_u32(int_time, pers);
-	*val = div_u64_rem(uval, MICRO, &rem);
-	*val2 = rem;
+	*val = div_u64_rem(uval, MICRO, val2);
 
 	return IIO_VAL_INT_PLUS_MICRO;
 }
@@ -1205,7 +1203,7 @@ static int opt4060_setup_trigger(struct opt4060_chip *chip, struct iio_dev *idev
 					IRQF_TRIGGER_FALLING | IRQF_ONESHOT,
 					name, idev);
 	if (ret)
-		return ret;
+		return dev_err_probe(chip->dev, ret, "Could not request IRQ\n");
 
 	init_completion(&chip->completion);
 

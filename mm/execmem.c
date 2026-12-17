@@ -164,11 +164,9 @@ static void execmem_cache_clean(struct work_struct *work)
 
 	mutex_lock(mutex);
 	mas_for_each(&mas, area, ULONG_MAX) {
-		struct vm_struct *vm = find_vm_area(area);
 		size_t size = mas_range_len(&mas);
 
-		if (vm && get_vm_area_size(vm) == size &&
-		    IS_ALIGNED(size, PMD_SIZE) &&
+		if (IS_ALIGNED(size, PMD_SIZE) &&
 		    IS_ALIGNED(mas.index, PMD_SIZE)) {
 			struct vm_struct *vm = find_vm_area(area);
 
@@ -205,6 +203,13 @@ static int execmem_cache_add_locked(void *ptr, size_t size, gfp_t gfp_mask)
 	return mas_store_gfp(&mas, (void *)lower, gfp_mask);
 }
 
+static int execmem_cache_add(void *ptr, size_t size, gfp_t gfp_mask)
+{
+	guard(mutex)(&execmem_cache.mutex);
+
+	return execmem_cache_add_locked(ptr, size, gfp_mask);
+}
+
 static bool within_range(struct execmem_range *range, struct ma_state *mas,
 			 size_t size)
 {
@@ -220,16 +225,18 @@ static bool within_range(struct execmem_range *range, struct ma_state *mas,
 	return false;
 }
 
-static void *execmem_cache_alloc_locked(struct execmem_range *range, size_t size)
+static void *__execmem_cache_alloc(struct execmem_range *range, size_t size)
 {
 	struct maple_tree *free_areas = &execmem_cache.free_areas;
 	struct maple_tree *busy_areas = &execmem_cache.busy_areas;
 	MA_STATE(mas_free, free_areas, 0, ULONG_MAX);
 	MA_STATE(mas_busy, busy_areas, 0, ULONG_MAX);
+	struct mutex *mutex = &execmem_cache.mutex;
 	unsigned long addr, last, area_size = 0;
 	void *area, *ptr = NULL;
 	int err;
 
+	mutex_lock(mutex);
 	mas_for_each(&mas_free, area, ULONG_MAX) {
 		area_size = mas_range_len(&mas_free);
 
@@ -238,7 +245,7 @@ static void *execmem_cache_alloc_locked(struct execmem_range *range, size_t size
 	}
 
 	if (area_size < size)
-		return NULL;
+		goto out_unlock;
 
 	addr = mas_free.index;
 	last = mas_free.last;
@@ -247,7 +254,7 @@ static void *execmem_cache_alloc_locked(struct execmem_range *range, size_t size
 	mas_set_range(&mas_busy, addr, addr + size - 1);
 	err = mas_store_gfp(&mas_busy, (void *)addr, GFP_KERNEL);
 	if (err)
-		return NULL;
+		goto out_unlock;
 
 	mas_store_gfp(&mas_free, NULL, GFP_KERNEL);
 	if (area_size > size) {
@@ -261,25 +268,19 @@ static void *execmem_cache_alloc_locked(struct execmem_range *range, size_t size
 		err = mas_store_gfp(&mas_free, ptr, GFP_KERNEL);
 		if (err) {
 			mas_store_gfp(&mas_busy, NULL, GFP_KERNEL);
-			return NULL;
+			goto out_unlock;
 		}
 	}
 	ptr = (void *)addr;
 
+out_unlock:
+	mutex_unlock(mutex);
 	return ptr;
 }
 
-static void *__execmem_cache_alloc(struct execmem_range *range, size_t size)
-{
-	guard(mutex)(&execmem_cache.mutex);
-
-	return execmem_cache_alloc_locked(range, size);
-}
-
-static void *execmem_cache_populate_alloc(struct execmem_range *range, size_t size)
+static int execmem_cache_populate(struct execmem_range *range, size_t size)
 {
 	unsigned long vm_flags = VM_ALLOW_HUGE_VMAP;
-	struct mutex *mutex = &execmem_cache.mutex;
 	struct vm_struct *vm;
 	size_t alloc_size;
 	int err = -ENOMEM;
@@ -293,7 +294,7 @@ static void *execmem_cache_populate_alloc(struct execmem_range *range, size_t si
 	}
 
 	if (!p)
-		return NULL;
+		return err;
 
 	vm = find_vm_area(p);
 	if (!vm)
@@ -306,39 +307,33 @@ static void *execmem_cache_populate_alloc(struct execmem_range *range, size_t si
 	if (err)
 		goto err_free_mem;
 
-	/*
-	 * New memory blocks must be allocated and added to the cache
-	 * as an atomic operation, otherwise they may be consumed
-	 * by a parallel call to the execmem_cache_alloc function.
-	 */
-	mutex_lock(mutex);
-	err = execmem_cache_add_locked(p, alloc_size, GFP_KERNEL);
+	err = execmem_cache_add(p, alloc_size, GFP_KERNEL);
 	if (err)
 		goto err_reset_direct_map;
 
-	p = execmem_cache_alloc_locked(range, size);
-
-	mutex_unlock(mutex);
-
-	return p;
+	return 0;
 
 err_reset_direct_map:
-	mutex_unlock(mutex);
 	execmem_set_direct_map_valid(vm, true);
 err_free_mem:
 	vfree(p);
-	return NULL;
+	return err;
 }
 
 static void *execmem_cache_alloc(struct execmem_range *range, size_t size)
 {
 	void *p;
+	int err;
 
 	p = __execmem_cache_alloc(range, size);
 	if (p)
 		return p;
 
-	return execmem_cache_populate_alloc(range, size);
+	err = execmem_cache_populate(range, size);
+	if (err)
+		return NULL;
+
+	return __execmem_cache_alloc(range, size);
 }
 
 static inline bool is_pending_free(void *ptr)

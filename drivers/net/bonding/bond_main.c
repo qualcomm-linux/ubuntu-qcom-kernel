@@ -492,7 +492,7 @@ static int bond_ipsec_add_sa(struct net_device *bond_dev,
 	    !real_dev->xfrmdev_ops->xdo_dev_state_add ||
 	    netif_is_bond_master(real_dev)) {
 		NL_SET_ERR_MSG_MOD(extack, "Slave does not support ipsec offload");
-		err = -EOPNOTSUPP;
+		err = -EINVAL;
 		goto out;
 	}
 
@@ -1243,7 +1243,7 @@ static void bond_peer_notify_may_events(struct bonding *bond, bool force)
 	}
 
 	if (notified || force)
-		WRITE_ONCE(bond->send_peer_notif, bond->send_peer_notif - 1);
+		bond->send_peer_notif--;
 }
 
 /**
@@ -2280,7 +2280,7 @@ skip_mac_set:
 		}
 	}
 
-	WRITE_ONCE(bond->slave_cnt, bond->slave_cnt + 1);
+	bond->slave_cnt++;
 	netdev_compute_master_upper_features(bond->dev, true);
 	bond_set_carrier(bond);
 
@@ -2513,7 +2513,9 @@ static int __bond_release_one(struct net_device *bond_dev,
 		bond_alb_deinit_slave(bond, slave);
 	}
 
-	if (!all && oldcurrent == slave) {
+	if (all) {
+		RCU_INIT_POINTER(bond->curr_active_slave, NULL);
+	} else if (oldcurrent == slave) {
 		/* Note that we hold RTNL over this sequence, so there
 		 * is no concern that another slave add/remove event
 		 * will interfere.
@@ -2527,7 +2529,7 @@ static int __bond_release_one(struct net_device *bond_dev,
 
 	unblock_netpoll_tx();
 	synchronize_rcu();
-	WRITE_ONCE(bond->slave_cnt, bond->slave_cnt - 1);
+	bond->slave_cnt--;
 
 	if (!bond_has_slaves(bond)) {
 		call_netdevice_notifiers(NETDEV_CHANGEADDR, bond->dev);
@@ -4376,13 +4378,13 @@ static int bond_open(struct net_device *bond_dev)
 
 	if (bond->params.arp_interval) {  /* arp interval, in milliseconds. */
 		queue_delayed_work(bond->wq, &bond->arp_work, 0);
-		WRITE_ONCE(bond->recv_probe, bond_rcv_validate);
+		bond->recv_probe = bond_rcv_validate;
 	}
 
 	if (BOND_MODE(bond) == BOND_MODE_8023AD) {
 		queue_delayed_work(bond->wq, &bond->ad_work, 0);
 		/* register to receive LACPDUs */
-		WRITE_ONCE(bond->recv_probe, bond_3ad_lacpdu_recv);
+		bond->recv_probe = bond_3ad_lacpdu_recv;
 		bond_3ad_initiate_agg_selection(bond, 1);
 
 		bond_for_each_slave(bond, slave, iter)
@@ -4404,7 +4406,7 @@ static int bond_close(struct net_device *bond_dev)
 	struct slave *slave;
 
 	bond_work_cancel_all(bond);
-	WRITE_ONCE(bond->send_peer_notif, 0);
+	bond->send_peer_notif = 0;
 	WRITE_ONCE(bond->recv_probe, NULL);
 
 	/* Wait for any in-flight RX handlers */
@@ -5115,7 +5117,7 @@ static void bond_skip_slave(struct bond_up_slave *slaves,
 		if (skipslave == slaves->arr[idx]) {
 			slaves->arr[idx] =
 				slaves->arr[slaves->count - 1];
-			WRITE_ONCE(slaves->count, slaves->count - 1);
+			slaves->count--;
 			break;
 		}
 	}
@@ -5731,12 +5733,12 @@ static int bond_xdp_set(struct net_device *dev, struct bpf_prog *prog,
 			bpf_prog_inc(prog);
 	}
 
-	if (prog && !old_prog)
+	if (prog) {
 		static_branch_inc(&bpf_master_redirect_enabled_key);
-	else if (!prog && old_prog)
-		static_branch_dec(&bpf_master_redirect_enabled_key);
-	if (old_prog)
+	} else if (old_prog) {
 		bpf_prog_put(old_prog);
+		static_branch_dec(&bpf_master_redirect_enabled_key);
+	}
 
 	return 0;
 
@@ -6270,7 +6272,7 @@ static int __init bond_check_params(struct bond_params *params)
 	}
 
 	for (arp_ip_count = 0, i = 0;
-	     (i < BOND_MAX_ARP_TARGETS) && arp_ip_target[i]; i++) {
+	     (arp_ip_count < BOND_MAX_ARP_TARGETS) && arp_ip_target[i]; i++) {
 		__be32 ip;
 
 		/* not a complete check, but good enough to catch mistakes */

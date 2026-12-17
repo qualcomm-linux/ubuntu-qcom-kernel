@@ -98,22 +98,7 @@ MSM_ACCESSOR(ctl)
 MSM_ACCESSOR(io)
 MSM_ACCESSOR(intr_cfg)
 MSM_ACCESSOR(intr_status)
-
-static u32 msm_readl_intr_target(struct msm_pinctrl *pctrl,
-				 const struct msm_pingroup *g)
-{
-	u32 reg = g->intr_target_reg ? g->intr_target_reg : g->intr_cfg_reg;
-
-	return readl(pctrl->regs[g->tile] + reg);
-}
-
-static void msm_writel_intr_target(u32 val, struct msm_pinctrl *pctrl,
-				   const struct msm_pingroup *g)
-{
-	u32 reg = g->intr_target_reg ? g->intr_target_reg : g->intr_cfg_reg;
-
-	writel(val, pctrl->regs[g->tile] + reg);
-}
+MSM_ACCESSOR(intr_target)
 
 static void msm_ack_intr_status(struct msm_pinctrl *pctrl,
 				const struct msm_pingroup *g)
@@ -1012,8 +997,10 @@ static void msm_gpio_irq_ack(struct irq_data *d)
 
 static void msm_gpio_irq_eoi(struct irq_data *d)
 {
-	if (d->parent_data)
-		irq_chip_eoi_parent(d);
+	d = d->parent_data;
+
+	if (d)
+		d->chip->irq_eoi(d);
 }
 
 static bool msm_gpio_needs_dual_edge_parent_workaround(struct irq_data *d,
@@ -1091,8 +1078,7 @@ static int msm_gpio_irq_set_type(struct irq_data *d, unsigned int type)
 		intr_target_mask = GENMASK(g->intr_target_width - 1, 0);
 
 	if (pctrl->intr_target_use_scm) {
-		u32 reg = g->intr_target_reg ? g->intr_target_reg : g->intr_cfg_reg;
-		u32 addr = pctrl->phys_base[0] + reg;
+		u32 addr = pctrl->phys_base[0] + g->intr_target_reg;
 		int ret;
 
 		qcom_scm_io_readl(addr, &val);
@@ -1591,11 +1577,11 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 	pctrl->desc.pins = pctrl->soc->pins;
 	pctrl->desc.npins = pctrl->soc->npins;
 
-	ret = devm_pinctrl_register_and_init(&pdev->dev, &pctrl->desc,
-					     pctrl, &pctrl->pctrl);
-	if (ret)
-		return dev_err_probe(&pdev->dev, ret,
-				     "Couldn't register pinctrl driver\n");
+	pctrl->pctrl = devm_pinctrl_register(&pdev->dev, &pctrl->desc, pctrl);
+	if (IS_ERR(pctrl->pctrl)) {
+		dev_err(&pdev->dev, "Couldn't register pinctrl driver\n");
+		return PTR_ERR(pctrl->pctrl);
+	}
 
 	for (i = 0; i < soc_data->nfunctions; i++) {
 		func = &soc_data->functions[i];
@@ -1604,11 +1590,6 @@ int msm_pinctrl_probe(struct platform_device *pdev,
 		if (ret < 0)
 			return ret;
 	}
-
-	ret = pinctrl_enable(pctrl->pctrl);
-	if (ret)
-		return dev_err_probe(&pdev->dev, ret,
-				     "Couldn't enable pinctrl driver\n");
 
 	ret = msm_gpio_init(pctrl);
 	if (ret)

@@ -8,9 +8,7 @@
 #include <linux/ieee80211.h>
 #include <linux/unaligned.h>
 
-struct michael_mic_ctx {
-	u32 l, r;
-};
+#include "michael.h"
 
 static void michael_block(struct michael_mic_ctx *mctx, u32 val)
 {
@@ -83,4 +81,3 @@ void michael_mic(const u8 *key, struct ieee80211_hdr *hdr,
 	put_unaligned_le32(mctx.l, mic);
 	put_unaligned_le32(mctx.r, mic + 4);
 }
-EXPORT_SYMBOL_GPL(michael_mic);

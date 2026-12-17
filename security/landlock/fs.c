@@ -57,7 +57,7 @@ static void release_inode(struct landlock_object *const object)
 	__releases(object->lock)
 {
 	struct inode *const inode = object->underobj;
-	atomic_long_t *inode_refs;
+	struct super_block *sb;
 
 	if (!inode) {
 		spin_unlock(&object->lock);
@@ -73,8 +73,8 @@ static void release_inode(struct landlock_object *const object)
 	 * Makes sure that if the filesystem is concurrently unmounted,
 	 * hook_sb_delete() will wait for us to finish iput().
 	 */
-	inode_refs = &landlock_superblock(inode->i_sb)->inode_refs;
-	atomic_long_inc(inode_refs);
+	sb = inode->i_sb;
+	atomic_long_inc(&landlock_superblock(sb)->inode_refs);
 	spin_unlock(&object->lock);
 	/*
 	 * Because object->underobj was not NULL, hook_sb_delete() and
@@ -88,8 +88,8 @@ static void release_inode(struct landlock_object *const object)
 	 */
 
 	iput(inode);
-	if (atomic_long_dec_and_test(inode_refs))
-		wake_up_var(inode_refs);
+	if (atomic_long_dec_and_test(&landlock_superblock(sb)->inode_refs))
+		wake_up_var(&landlock_superblock(sb)->inode_refs);
 }
 
 static const struct landlock_object_underops landlock_fs_underops = {
@@ -565,7 +565,7 @@ static void test_no_more_access(struct kunit *const test)
 
 static bool is_layer_masks_allowed(const struct layer_access_masks *masks)
 {
-	return mem_is_zero(&masks->access, sizeof(masks->access));
+	return !memchr_inv(&masks->access, 0, sizeof(masks->access));
 }
 
 /*
@@ -1211,12 +1211,11 @@ static int current_check_refer_path(struct dentry *const old_dentry,
 	/*
 	 * old_dentry may be the root of the common mount point and
 	 * !IS_ROOT(old_dentry) at the same time (e.g. with open_tree() and
-	 * OPEN_TREE_CLONE).  Pin the dentry used as old_parent in either case.
-	 * Otherwise, dget_parent() safely fetches and pins the current parent
-	 * against a concurrent rename(2).
+	 * OPEN_TREE_CLONE).  We do not need to call dget(old_parent) because
+	 * we keep a reference to old_dentry.
 	 */
-	old_parent = (old_dentry == mnt_dir.dentry) ? dget(old_dentry) :
-						      dget_parent(old_dentry);
+	old_parent = (old_dentry == mnt_dir.dentry) ? old_dentry :
+						      old_dentry->d_parent;
 
 	/* new_dir->dentry is equal to new_dentry->d_parent */
 	allow_parent1 = collect_domain_accesses(subject->domain, mnt_dir.dentry,
@@ -1226,10 +1225,8 @@ static int current_check_refer_path(struct dentry *const old_dentry,
 						new_dir->dentry,
 						&layer_masks_parent2);
 
-	if (allow_parent1 && allow_parent2) {
-		dput(old_parent);
+	if (allow_parent1 && allow_parent2)
 		return 0;
-	}
 
 	/*
 	 * To be able to compare source and destination domain access rights,
@@ -1241,10 +1238,8 @@ static int current_check_refer_path(struct dentry *const old_dentry,
 		    subject->domain, &mnt_dir, access_request_parent1,
 		    &layer_masks_parent1, &request1, old_dentry,
 		    access_request_parent2, &layer_masks_parent2, &request2,
-		    exchange ? new_dentry : NULL)) {
-		dput(old_parent);
+		    exchange ? new_dentry : NULL))
 		return 0;
-	}
 
 	if (request1.access) {
 		request1.audit.u.path.dentry = old_parent;
@@ -1254,7 +1249,6 @@ static int current_check_refer_path(struct dentry *const old_dentry,
 		request2.audit.u.path.dentry = new_dir->dentry;
 		landlock_log_denial(subject, &request2);
 	}
-	dput(old_parent);
 
 	/*
 	 * This prioritizes EACCES over EXDEV for all actions, including

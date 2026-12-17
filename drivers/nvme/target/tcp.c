@@ -6,7 +6,6 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 #include <linux/module.h>
 #include <linux/init.h>
-#include <linux/jiffies.h>
 #include <linux/slab.h>
 #include <linux/crc32c.h>
 #include <linux/err.h>
@@ -77,24 +76,8 @@ MODULE_PARM_DESC(idle_poll_period_usecs,
 /*
  * TLS handshake timeout
  */
-static unsigned int tls_handshake_timeout = 10;
-
-static int tls_handshake_timeout_set(const char *val,
-				     const struct kernel_param *kp)
-{
-	return param_set_uint_minmax(val, kp, 0,
-		min_t(unsigned long, UINT_MAX / MSEC_PER_SEC,
-		      MAX_JIFFY_OFFSET / HZ));
-}
-
-static const struct kernel_param_ops tls_handshake_timeout_ops = {
-	.set = tls_handshake_timeout_set,
-	.get = param_get_uint,
-};
-
-module_param_cb(tls_handshake_timeout, &tls_handshake_timeout_ops,
-		&tls_handshake_timeout, 0644);
-__MODULE_PARM_TYPE(tls_handshake_timeout, "uint");
+static int tls_handshake_timeout = 10;
+module_param(tls_handshake_timeout, int, 0644);
 MODULE_PARM_DESC(tls_handshake_timeout,
 		 "nvme TLS handshake timeout in seconds (default 10)");
 #endif
@@ -1943,7 +1926,6 @@ static int nvmet_tcp_tls_handshake(struct nvmet_tcp_queue *queue)
 {
 	int ret = -EOPNOTSUPP;
 	struct tls_handshake_args args;
-	unsigned int timeout = READ_ONCE(tls_handshake_timeout);
 
 	if (queue->state != NVMET_TCP_Q_TLS_HANDSHAKE) {
 		pr_warn("cannot start TLS in state %d\n", queue->state);
@@ -1957,7 +1939,7 @@ static int nvmet_tcp_tls_handshake(struct nvmet_tcp_queue *queue)
 	args.ta_done = nvmet_tcp_tls_handshake_done;
 	args.ta_data = queue;
 	args.ta_keyring = key_serial(queue->port->nport->keyring);
-	args.ta_timeout_ms = timeout * MSEC_PER_SEC;
+	args.ta_timeout_ms = tls_handshake_timeout * 1000;
 
 	ret = tls_server_hello_psk(&args, GFP_KERNEL);
 	if (ret) {
@@ -1965,7 +1947,7 @@ static int nvmet_tcp_tls_handshake(struct nvmet_tcp_queue *queue)
 		pr_err("failed to start TLS, err=%d\n", ret);
 	} else {
 		queue_delayed_work(nvmet_wq, &queue->tls_handshake_tmo_work,
-				   (unsigned long)timeout * HZ);
+				   tls_handshake_timeout * HZ);
 	}
 	return ret;
 }

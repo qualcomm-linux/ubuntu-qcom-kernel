@@ -436,44 +436,36 @@ static void ath11k_ahb_init_qmi_ce_config(struct ath11k_base *ab)
 	ab->qmi.service_ins_id = ab->hw_params.qmi_service_ins_id;
 }
 
-static void ath11k_ahb_free_ext_irq_grp(struct ath11k_base *ab,
-					struct ath11k_ext_irq_grp *irq_grp)
-{
-	int j;
-
-	for (j = 0; j < irq_grp->num_irq; j++)
-		free_irq(ab->irq_num[irq_grp->irqs[j]], irq_grp);
-
-	netif_napi_del(&irq_grp->napi);
-	free_netdev(irq_grp->napi_ndev);
-}
-
 static void ath11k_ahb_free_ext_irq(struct ath11k_base *ab)
 {
-	int i;
+	int i, j;
 
-	for (i = 0; i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++)
-		ath11k_ahb_free_ext_irq_grp(ab, &ab->ext_irq_grp[i]);
-}
+	for (i = 0; i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++) {
+		struct ath11k_ext_irq_grp *irq_grp = &ab->ext_irq_grp[i];
 
-static void ath11k_ahb_free_ce_irqs(struct ath11k_base *ab, int max_idx)
-{
-	int irq_idx, i;
+		for (j = 0; j < irq_grp->num_irq; j++)
+			free_irq(ab->irq_num[irq_grp->irqs[j]], irq_grp);
 
-	for (i = 0; i < max_idx; i++) {
-		if (ath11k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR)
-			continue;
-		irq_idx = ATH11K_IRQ_CE0_OFFSET + i;
-		free_irq(ab->irq_num[irq_idx], &ab->ce.ce_pipe[i]);
+		netif_napi_del(&irq_grp->napi);
+		free_netdev(irq_grp->napi_ndev);
 	}
 }
 
 static void ath11k_ahb_free_irq(struct ath11k_base *ab)
 {
+	int irq_idx;
+	int i;
+
 	if (ab->hw_params.hybrid_bus_type)
 		return ath11k_pcic_free_irq(ab);
 
-	ath11k_ahb_free_ce_irqs(ab, ab->hw_params.ce_count);
+	for (i = 0; i < ab->hw_params.ce_count; i++) {
+		if (ath11k_ce_get_attr_flags(ab, i) & CE_ATTR_DIS_INTR)
+			continue;
+		irq_idx = ATH11K_IRQ_CE0_OFFSET + i;
+		free_irq(ab->irq_num[irq_idx], &ab->ce.ce_pipe[i]);
+	}
+
 	ath11k_ahb_free_ext_irq(ab);
 }
 
@@ -537,25 +529,20 @@ static irqreturn_t ath11k_ahb_ext_interrupt_handler(int irq, void *arg)
 static int ath11k_ahb_config_ext_irq(struct ath11k_base *ab)
 {
 	struct ath11k_hw_params *hw = &ab->hw_params;
-	struct ath11k_ext_irq_grp *irq_grp;
 	int i, j;
 	int irq;
 	int ret;
 
 	for (i = 0; i < ATH11K_EXT_IRQ_GRP_NUM_MAX; i++) {
+		struct ath11k_ext_irq_grp *irq_grp = &ab->ext_irq_grp[i];
 		u32 num_irq = 0;
-
-		irq_grp = &ab->ext_irq_grp[i];
 
 		irq_grp->ab = ab;
 		irq_grp->grp_id = i;
 
 		irq_grp->napi_ndev = alloc_netdev_dummy(0);
-		if (!irq_grp->napi_ndev) {
-			ret = -ENOMEM;
-			irq_grp->num_irq = 0;
-			goto err_request_irq;
-		}
+		if (!irq_grp->napi_ndev)
+			return -ENOMEM;
 
 		netif_napi_add(irq_grp->napi_ndev, &irq_grp->napi,
 			       ath11k_ahb_ext_grp_napi_poll);
@@ -603,11 +590,14 @@ static int ath11k_ahb_config_ext_irq(struct ath11k_base *ab)
 				}
 			}
 		}
-		for (j = 0; j < num_irq; j++) {
+		irq_grp->num_irq = num_irq;
+
+		for (j = 0; j < irq_grp->num_irq; j++) {
 			int irq_idx = irq_grp->irqs[j];
 
 			irq = platform_get_irq_byname(ab->pdev,
 						      irq_name[irq_idx]);
+			ab->irq_num[irq_idx] = irq;
 			irq_set_status_flags(irq, IRQ_NOAUTOEN | IRQ_DISABLE_UNLAZY);
 			ret = request_irq(irq, ath11k_ahb_ext_interrupt_handler,
 					  IRQF_TRIGGER_RISING,
@@ -615,24 +605,11 @@ static int ath11k_ahb_config_ext_irq(struct ath11k_base *ab)
 			if (ret) {
 				ath11k_err(ab, "failed request_irq for %d\n",
 					   irq);
-				irq_grp->num_irq = j;
-				ath11k_ahb_free_ext_irq_grp(ab, irq_grp);
-				goto err_request_irq;
 			}
-			ab->irq_num[irq_idx] = irq;
 		}
-
-		irq_grp->num_irq = num_irq;
 	}
 
 	return 0;
-
-err_request_irq:
-	for (i--; i >= 0; i--) {
-		irq_grp = &ab->ext_irq_grp[i];
-		ath11k_ahb_free_ext_irq_grp(ab, irq_grp);
-	}
-	return ret;
 }
 
 static int ath11k_ahb_config_irq(struct ath11k_base *ab)
@@ -657,24 +634,16 @@ static int ath11k_ahb_config_irq(struct ath11k_base *ab)
 		ret = request_irq(irq, ath11k_ahb_ce_interrupt_handler,
 				  IRQF_TRIGGER_RISING, irq_name[irq_idx],
 				  ce_pipe);
-		if (ret) {
-			ath11k_err(ab, "failed request_irq for %d\n", irq);
-			ath11k_ahb_free_ce_irqs(ab, i);
+		if (ret)
 			return ret;
-		}
 
 		ab->irq_num[irq_idx] = irq;
 	}
 
 	/* Configure external interrupts */
 	ret = ath11k_ahb_config_ext_irq(ab);
-	if (ret) {
-		ath11k_err(ab, "failed to configure ext irq: %d\n", ret);
-		ath11k_ahb_free_ce_irqs(ab, ab->hw_params.ce_count);
-		return ret;
-	}
 
-	return 0;
+	return ret;
 }
 
 static int ath11k_ahb_map_service_to_pipe(struct ath11k_base *ab, u16 service_id,
@@ -723,19 +692,19 @@ static int ath11k_ahb_map_service_to_pipe(struct ath11k_base *ab, u16 service_id
 static int ath11k_ahb_hif_suspend(struct ath11k_base *ab)
 {
 	struct ath11k_ahb *ab_ahb = ath11k_ahb_priv(ab);
-	bool may_wakeup = device_may_wakeup(ab->dev);
 	u32 wake_irq;
 	u32 value = 0;
 	int ret;
 
+	if (!device_may_wakeup(ab->dev))
+		return -EPERM;
+
 	wake_irq = ab->irq_num[ATH11K_PCI_IRQ_CE0_OFFSET + ATH11K_PCI_CE_WAKE_IRQ];
 
-	if (may_wakeup) {
-		ret = enable_irq_wake(wake_irq);
-		if (ret) {
-			ath11k_err(ab, "failed to enable wakeup irq: %d\n", ret);
-			return ret;
-		}
+	ret = enable_irq_wake(wake_irq);
+	if (ret) {
+		ath11k_err(ab, "failed to enable wakeup irq :%d\n", ret);
+		return ret;
 	}
 
 	value = u32_encode_bits(ab_ahb->smp2p_info.seq_no++,
@@ -747,8 +716,6 @@ static int ath11k_ahb_hif_suspend(struct ath11k_base *ab)
 					  ATH11K_AHB_SMP2P_SMEM_VALUE_MASK, value);
 	if (ret) {
 		ath11k_err(ab, "failed to send smp2p power save enter cmd :%d\n", ret);
-		if (may_wakeup)
-			disable_irq_wake(wake_irq);
 		return ret;
 	}
 
@@ -764,14 +731,15 @@ static int ath11k_ahb_hif_resume(struct ath11k_base *ab)
 	u32 value = 0;
 	int ret;
 
+	if (!device_may_wakeup(ab->dev))
+		return -EPERM;
+
 	wake_irq = ab->irq_num[ATH11K_PCI_IRQ_CE0_OFFSET + ATH11K_PCI_CE_WAKE_IRQ];
 
-	if (device_may_wakeup(ab->dev)) {
-		ret = disable_irq_wake(wake_irq);
-		if (ret) {
-			ath11k_err(ab, "failed to disable wakeup irq: %d\n", ret);
-			return ret;
-		}
+	ret = disable_irq_wake(wake_irq);
+	if (ret) {
+		ath11k_err(ab, "failed to disable wakeup irq: %d\n", ret);
+		return ret;
 	}
 
 	reinit_completion(&ab->wow.wakeup_completed);
@@ -1345,48 +1313,10 @@ free_resources:
 	ath11k_ahb_free_resources(ab);
 }
 
-static __maybe_unused int ath11k_ahb_pm_suspend(struct device *dev)
-{
-	struct ath11k_base *ab = dev_get_drvdata(dev);
-	int ret;
-
-	if (!ab->hw_params.supports_suspend)
-		return 0;
-
-	ret = ath11k_core_suspend(ab);
-	if (ret)
-		ath11k_warn(ab, "failed to suspend core: %d\n", ret);
-
-	return 0;
-}
-
-static __maybe_unused int ath11k_ahb_pm_resume(struct device *dev)
-{
-	struct ath11k_base *ab = dev_get_drvdata(dev);
-	int ret;
-
-	if (!ab->hw_params.supports_suspend)
-		return 0;
-
-	ret = ath11k_core_resume(ab);
-	if (ret)
-		ath11k_warn(ab, "failed to resume core: %d\n", ret);
-
-	return ret;
-}
-
-static const struct dev_pm_ops __maybe_unused ath11k_ahb_pm_ops = {
-	.suspend = ath11k_ahb_pm_suspend,
-	.resume = ath11k_ahb_pm_resume,
-};
-
 static struct platform_driver ath11k_ahb_driver = {
 	.driver = {
 		.name = "ath11k",
 		.of_match_table = ath11k_ahb_of_match,
-#ifdef CONFIG_PM
-		.pm = &ath11k_ahb_pm_ops,
-#endif
 	},
 	.probe = ath11k_ahb_probe,
 	.remove = ath11k_ahb_remove,

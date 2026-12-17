@@ -6264,15 +6264,6 @@ static void process_adv_report(struct hci_dev *hdev, u8 type, bdaddr_t *bdaddr,
 	if (irk) {
 		bdaddr = &irk->bdaddr;
 		bdaddr_type = irk->addr_type;
-	} else {
-		/* The peer is on air with its identity address, so whatever
-		 * RPA is cached for it has been abandoned. Drop it, or
-		 * hci_connect_le() would swap it back in and dial an address
-		 * the peer no longer answers.
-		 */
-		irk = hci_find_irk_by_addr(hdev, bdaddr, bdaddr_type);
-		if (irk)
-			bacpy(&irk->rpa, BDADDR_ANY);
 	}
 
 	bdaddr_type = ev_bdaddr_type(hdev, bdaddr_type, &bdaddr_resolved);
@@ -6620,13 +6611,6 @@ static void hci_le_per_adv_report_evt(struct hci_dev *hdev, void *data,
 	struct hci_conn *pa_sync;
 
 	bt_dev_dbg(hdev, "sync_handle 0x%4.4x", le16_to_cpu(ev->sync_handle));
-
-	/* The reassembly in iso_connect_ind() copies ev->length bytes from the
-	 * stored event, so make sure the event actually carries that many data
-	 * bytes before it is consumed.
-	 */
-	if (!hci_le_ev_skb_pull(hdev, skb, HCI_EV_LE_PER_ADV_REPORT, ev->length))
-		return;
 
 	hci_dev_lock(hdev);
 

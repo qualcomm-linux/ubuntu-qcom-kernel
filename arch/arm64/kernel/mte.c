@@ -469,7 +469,7 @@ static int __access_remote_tags(struct mm_struct *mm, unsigned long addr,
 		 * was never mapped with PROT_MTE.
 		 */
 		if (!(vma->vm_flags & VM_MTE)) {
-			err = -EIO;
+			err = -EOPNOTSUPP;
 			put_page(page);
 			break;
 		}

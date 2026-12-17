@@ -17,7 +17,6 @@
 #include <linux/entry-virt.h>
 #include <linux/eventfd.h>
 #include <linux/poll.h>
-#include <linux/rcupdate.h>
 #include <linux/file.h>
 #include <linux/vmalloc.h>
 #include <asm/debugreg.h>
@@ -73,7 +72,6 @@ struct mshv_vtl_poll_file {
 	wait_queue_entry_t wait;
 	wait_queue_head_t *wqh;
 	poll_table pt;
-	int error;
 	int cpu;
 };
 
@@ -450,51 +448,17 @@ static void mshv_vtl_cancel(int cpu)
 static int mshv_vtl_poll_file_wake(wait_queue_entry_t *wait, unsigned int mode, int sync, void *key)
 {
 	struct mshv_vtl_poll_file *poll_file = container_of(wait, struct mshv_vtl_poll_file, wait);
-	__poll_t pollflags = key_to_poll(key);
-
-	if (pollflags & POLLFREE)
-		list_del_init(&wait->entry);
 
 	mshv_vtl_cancel(poll_file->cpu);
 
-	if (pollflags & POLLFREE) {
-		/* Publish teardown last; pair with acquire in the removal path. */
-		smp_store_release(&poll_file->wqh, NULL);
-	}
-
 	return 0;
-}
-
-static void mshv_vtl_poll_file_remove_wait_queue(struct mshv_vtl_poll_file *poll_file)
-{
-	wait_queue_head_t *wqh;
-
-	/* POLLFREE providers RCU-delay the waitqueue free. */
-	rcu_read_lock();
-	/* Pair with the release store in the POLLFREE callback. */
-	wqh = smp_load_acquire(&poll_file->wqh);
-	if (wqh)
-		remove_wait_queue(wqh, &poll_file->wait);
-	rcu_read_unlock();
-	WRITE_ONCE(poll_file->wqh, NULL);
 }
 
 static void mshv_vtl_ptable_queue_proc(struct file *file, wait_queue_head_t *wqh, poll_table *pt)
 {
 	struct mshv_vtl_poll_file *poll_file = container_of(pt, struct mshv_vtl_poll_file, pt);
 
-	if (poll_file->error)
-		return;
-
-	if (poll_file->wqh) {
-		if (poll_file->wqh == wqh)
-			return;
-
-		mshv_vtl_poll_file_remove_wait_queue(poll_file);
-		poll_file->error = -EINVAL;
-		return;
-	}
-
+	WARN_ON(poll_file->wqh);
 	poll_file->wqh = wqh;
 	add_wait_queue(wqh, &poll_file->wait);
 }
@@ -504,7 +468,6 @@ static int mshv_vtl_ioctl_set_poll_file(struct mshv_vtl_set_poll_file __user *us
 	struct file *file, *old_file;
 	struct mshv_vtl_poll_file *poll_file;
 	struct mshv_vtl_set_poll_file input;
-	int ret;
 
 	if (copy_from_user(&input, user_input, sizeof(input)))
 		return -EFAULT;
@@ -527,11 +490,12 @@ static int mshv_vtl_ioctl_set_poll_file(struct mshv_vtl_set_poll_file __user *us
 
 	mutex_lock(&mshv_vtl_poll_file_lock);
 
-	mshv_vtl_poll_file_remove_wait_queue(poll_file);
+	if (poll_file->wqh)
+		remove_wait_queue(poll_file->wqh, &poll_file->wait);
+	poll_file->wqh = NULL;
 
 	old_file = poll_file->file;
 	poll_file->file = file;
-	poll_file->error = 0;
 	poll_file->cpu = input.cpu;
 
 	if (file) {
@@ -539,18 +503,13 @@ static int mshv_vtl_ioctl_set_poll_file(struct mshv_vtl_set_poll_file __user *us
 		init_poll_funcptr(&poll_file->pt, mshv_vtl_ptable_queue_proc);
 		vfs_poll(file, &poll_file->pt);
 	}
-	ret = poll_file->error;
-	if (ret)
-		poll_file->file = NULL;
 
 	mutex_unlock(&mshv_vtl_poll_file_lock);
 
 	if (old_file)
 		fput(old_file);
-	if (ret)
-		fput(file);
 
-	return ret;
+	return 0;
 }
 
 /* Static table mapping register names to their corresponding actions */
@@ -859,9 +818,6 @@ static vm_fault_t mshv_vtl_fault(struct vm_fault *vmf)
 	} else {
 		return VM_FAULT_NOPAGE;
 	}
-
-	if (!page)
-		return VM_FAULT_SIGBUS;
 
 	get_page(page);
 	vmf->page = page;

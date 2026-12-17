@@ -332,49 +332,13 @@ static int validate_nan_cluster_id(const struct nlattr *attr,
 	return 0;
 }
 
-static int validate_nan_avail_blob(const struct nlattr *attr,
-				   struct netlink_ext_ack *extack)
-{
-	const u8 *data = nla_data(attr);
-	unsigned int len = nla_len(attr);
-	u16 attr_len;
-
-	/* Need at least: Attr ID (1) + Length (2) */
-	if (len < 3) {
-		NL_SET_ERR_MSG_FMT(extack,
-				   "NAN Availability: Too short (need at least 3 bytes, have %u)",
-				   len);
-		return -EINVAL;
-	}
-
-	if (data[0] != 0x12) {
-		NL_SET_ERR_MSG_FMT(extack,
-				   "NAN Availability: Invalid Attribute ID 0x%02x (expected 0x12)",
-				   data[0]);
-		return -EINVAL;
-	}
-
-	attr_len = get_unaligned_le16(&data[1]);
-
-	if (attr_len != len - 3) {
-		NL_SET_ERR_MSG_FMT(extack,
-				   "NAN Availability: Length field (%u) doesn't match data length (%u)",
-				   attr_len, len - 3);
-		return -EINVAL;
-	}
-
-	return 0;
-}
-
 static int validate_uhr_capa(const struct nlattr *attr,
 			     struct netlink_ext_ack *extack)
 {
 	const u8 *data = nla_data(attr);
 	unsigned int len = nla_len(attr);
 
-	if (!ieee80211_uhr_capa_size_ok(data, len, false))
-		return -EINVAL;
-	return 0;
+	return ieee80211_uhr_capa_size_ok(data, len, false);
 }
 
 static int validate_uhr_operation(const struct nlattr *attr,
@@ -984,7 +948,7 @@ static const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
 				       NL80211_MAX_SUPP_SELECTORS),
 	[NL80211_ATTR_MLO_RECONF_REM_LINKS] = { .type = NLA_U16 },
 	[NL80211_ATTR_EPCS] = { .type = NLA_FLAG },
-	[NL80211_ATTR_EXT_MLD_CAPA_AND_OPS] = { .type = NLA_U16 },
+	[NL80211_ATTR_ASSOC_MLD_EXT_CAPA_OPS] = { .type = NLA_U16 },
 	[NL80211_ATTR_WIPHY_RADIO_INDEX] = { .type = NLA_U8 },
 	[NL80211_ATTR_S1G_LONG_BEACON_PERIOD] = NLA_POLICY_MIN(NLA_U8, 2),
 	[NL80211_ATTR_S1G_SHORT_BEACON] =
@@ -997,14 +961,6 @@ static const struct nla_policy nl80211_policy[NUM_NL80211_ATTR] = {
 	[NL80211_ATTR_DISABLE_UHR] = { .type = NLA_FLAG },
 	[NL80211_ATTR_UHR_OPERATION] =
 		NLA_POLICY_VALIDATE_FN(NLA_BINARY, validate_uhr_operation),
-	[NL80211_ATTR_NAN_CHANNEL] = NLA_POLICY_NESTED(nl80211_policy),
-	[NL80211_ATTR_NAN_CHANNEL_ENTRY] = NLA_POLICY_EXACT_LEN(6),
-	[NL80211_ATTR_NAN_RX_NSS] = { .type = NLA_U8 },
-	[NL80211_ATTR_NAN_TIME_SLOTS] =
-		NLA_POLICY_EXACT_LEN(CFG80211_NAN_SCHED_NUM_TIME_SLOTS),
-	[NL80211_ATTR_NAN_AVAIL_BLOB] =
-		NLA_POLICY_VALIDATE_FN(NLA_BINARY, validate_nan_avail_blob),
-	[NL80211_ATTR_NAN_SCHED_DEFERRED] = { .type = NLA_FLAG },
 };
 
 /* policy for the key attributes */
@@ -3317,12 +3273,6 @@ static int nl80211_send_wiphy(struct cfg80211_registered_device *rdev,
 						 NL80211_ATTR_MLD_CAPA_AND_OPS,
 						 capab->mld_capa_and_ops)))
 					goto nla_put_failure;
-				if (rdev->wiphy.flags & WIPHY_FLAG_SUPPORTS_MLO &&
-				    capab->ext_mld_capa_and_ops &&
-				    nla_put_u16(msg,
-						NL80211_ATTR_EXT_MLD_CAPA_AND_OPS,
-						capab->ext_mld_capa_and_ops))
-					goto nla_put_failure;
 
 				nla_nest_end(msg, nested_ext_capab);
 				if (state->split)
@@ -3632,10 +3582,11 @@ static bool nl80211_can_set_dev_channel(struct wireless_dev *wdev)
 }
 
 static int _nl80211_parse_chandef(struct cfg80211_registered_device *rdev,
-				  struct netlink_ext_ack *extack,
-				  struct nlattr **attrs, bool monitor,
+				  struct genl_info *info, bool monitor,
 				  struct cfg80211_chan_def *chandef)
 {
+	struct netlink_ext_ack *extack = info->extack;
+	struct nlattr **attrs = info->attrs;
 	u32 control_freq;
 
 	if (!attrs[NL80211_ATTR_WIPHY_FREQ]) {
@@ -3645,10 +3596,10 @@ static int _nl80211_parse_chandef(struct cfg80211_registered_device *rdev,
 	}
 
 	control_freq = MHZ_TO_KHZ(
-			nla_get_u32(attrs[NL80211_ATTR_WIPHY_FREQ]));
-	if (attrs[NL80211_ATTR_WIPHY_FREQ_OFFSET])
+			nla_get_u32(info->attrs[NL80211_ATTR_WIPHY_FREQ]));
+	if (info->attrs[NL80211_ATTR_WIPHY_FREQ_OFFSET])
 		control_freq +=
-		    nla_get_u32(attrs[NL80211_ATTR_WIPHY_FREQ_OFFSET]);
+		    nla_get_u32(info->attrs[NL80211_ATTR_WIPHY_FREQ_OFFSET]);
 
 	memset(chandef, 0, sizeof(*chandef));
 	chandef->chan = ieee80211_get_channel_khz(&rdev->wiphy, control_freq);
@@ -3719,43 +3670,40 @@ static int _nl80211_parse_chandef(struct cfg80211_registered_device *rdev,
 			attrs[NL80211_ATTR_S1G_PRIMARY_2MHZ]);
 	}
 
-	if (attrs[NL80211_ATTR_WIPHY_EDMG_CHANNELS]) {
+	if (info->attrs[NL80211_ATTR_WIPHY_EDMG_CHANNELS]) {
 		chandef->edmg.channels =
-		      nla_get_u8(attrs[NL80211_ATTR_WIPHY_EDMG_CHANNELS]);
+		      nla_get_u8(info->attrs[NL80211_ATTR_WIPHY_EDMG_CHANNELS]);
 
-		if (attrs[NL80211_ATTR_WIPHY_EDMG_BW_CONFIG])
+		if (info->attrs[NL80211_ATTR_WIPHY_EDMG_BW_CONFIG])
 			chandef->edmg.bw_config =
-		     nla_get_u8(attrs[NL80211_ATTR_WIPHY_EDMG_BW_CONFIG]);
+		     nla_get_u8(info->attrs[NL80211_ATTR_WIPHY_EDMG_BW_CONFIG]);
 	} else {
 		chandef->edmg.bw_config = 0;
 		chandef->edmg.channels = 0;
 	}
 
-	if (attrs[NL80211_ATTR_PUNCT_BITMAP]) {
+	if (info->attrs[NL80211_ATTR_PUNCT_BITMAP]) {
 		chandef->punctured =
-			nla_get_u32(attrs[NL80211_ATTR_PUNCT_BITMAP]);
+			nla_get_u32(info->attrs[NL80211_ATTR_PUNCT_BITMAP]);
 
 		if (chandef->punctured &&
 		    !wiphy_ext_feature_isset(&rdev->wiphy,
 					     NL80211_EXT_FEATURE_PUNCT)) {
-			NL_SET_ERR_MSG_ATTR(extack,
-					    attrs[NL80211_ATTR_WIPHY_FREQ],
-					    "driver doesn't support puncturing");
+			NL_SET_ERR_MSG(extack,
+				       "driver doesn't support puncturing");
 			return -EINVAL;
 		}
 	}
 
 	if (!cfg80211_chandef_valid(chandef)) {
-		NL_SET_ERR_MSG_ATTR(extack, attrs[NL80211_ATTR_WIPHY_FREQ],
-				    "invalid channel definition");
+		NL_SET_ERR_MSG(extack, "invalid channel definition");
 		return -EINVAL;
 	}
 
 	if (!_cfg80211_chandef_usable(&rdev->wiphy, chandef,
 				      IEEE80211_CHAN_DISABLED,
 				      monitor ? IEEE80211_CHAN_CAN_MONITOR : 0)) {
-		NL_SET_ERR_MSG_ATTR(extack, attrs[NL80211_ATTR_WIPHY_FREQ],
-				    "(extension) channel is disabled");
+		NL_SET_ERR_MSG(extack, "(extension) channel is disabled");
 		return -EINVAL;
 	}
 
@@ -3770,11 +3718,10 @@ static int _nl80211_parse_chandef(struct cfg80211_registered_device *rdev,
 }
 
 int nl80211_parse_chandef(struct cfg80211_registered_device *rdev,
-			  struct netlink_ext_ack *extack,
-			  struct nlattr **attrs,
+			  struct genl_info *info,
 			  struct cfg80211_chan_def *chandef)
 {
-	return _nl80211_parse_chandef(rdev, extack, attrs, false, chandef);
+	return _nl80211_parse_chandef(rdev, info, false, chandef);
 }
 
 static int __nl80211_set_channel(struct cfg80211_registered_device *rdev,
@@ -3801,7 +3748,7 @@ static int __nl80211_set_channel(struct cfg80211_registered_device *rdev,
 		link_id = 0;
 	}
 
-	result = _nl80211_parse_chandef(rdev, info->extack, info->attrs,
+	result = _nl80211_parse_chandef(rdev, info,
 					iftype == NL80211_IFTYPE_MONITOR,
 					&chandef);
 	if (result)
@@ -4230,13 +4177,12 @@ static int nl80211_set_wiphy(struct sk_buff *skb, struct genl_info *info)
 			rdev->wiphy.retry_long = retry_long;
 		if (changed & WIPHY_PARAM_FRAG_THRESHOLD)
 			rdev->wiphy.frag_threshold = frag_threshold;
-		if (changed & WIPHY_PARAM_RTS_THRESHOLD) {
+		if ((changed & WIPHY_PARAM_RTS_THRESHOLD) &&
+		    old_radio_rts_threshold) {
 			rdev->wiphy.rts_threshold = rts_threshold;
-			if (old_radio_rts_threshold) {
-				for (i = 0; i < rdev->wiphy.n_radio; i++)
-					rdev->wiphy.radio_cfg[i].rts_threshold =
-						rdev->wiphy.rts_threshold;
-			}
+			for (i = 0 ; i < rdev->wiphy.n_radio; i++)
+				rdev->wiphy.radio_cfg[i].rts_threshold =
+					rdev->wiphy.rts_threshold;
 		}
 		if (changed & WIPHY_PARAM_COVERAGE_CLASS)
 			rdev->wiphy.coverage_class = coverage_class;
@@ -4296,10 +4242,6 @@ int nl80211_send_chandef(struct sk_buff *msg, const struct cfg80211_chan_def *ch
 	if (nla_put_u32(msg, NL80211_ATTR_CHANNEL_WIDTH, chandef->width))
 		return -ENOBUFS;
 	if (nla_put_u32(msg, NL80211_ATTR_CENTER_FREQ1, chandef->center_freq1))
-		return -ENOBUFS;
-	if (chandef->freq1_offset &&
-	    nla_put_u32(msg, NL80211_ATTR_CENTER_FREQ1_OFFSET,
-			chandef->freq1_offset))
 		return -ENOBUFS;
 	if (chandef->center_freq2 &&
 	    nla_put_u32(msg, NL80211_ATTR_CENTER_FREQ2, chandef->center_freq2))
@@ -6550,12 +6492,8 @@ static int nl80211_calculate_ap_params(struct cfg80211_ap_settings *params)
 	if (cap && cap->datalen >= sizeof(*params->he_cap) + 1)
 		params->he_cap = (void *)(cap->data + 1);
 	cap = cfg80211_find_ext_elem(WLAN_EID_EXT_HE_OPERATION, ies, ies_len);
-	if (cap && cap->datalen >= sizeof(*params->he_oper) + 1) {
+	if (cap && cap->datalen >= sizeof(*params->he_oper) + 1)
 		params->he_oper = (void *)(cap->data + 1);
-		/* takes extension ID into account */
-		if (cap->datalen < ieee80211_he_oper_size((void *)params->he_oper))
-			return -EINVAL;
-	}
 	cap = cfg80211_find_ext_elem(WLAN_EID_EXT_EHT_CAPABILITY, ies, ies_len);
 	if (cap) {
 		if (!cap->datalen)
@@ -6897,8 +6835,7 @@ static int nl80211_start_ap(struct sk_buff *skb, struct genl_info *info)
 	}
 
 	if (info->attrs[NL80211_ATTR_WIPHY_FREQ]) {
-		err = nl80211_parse_chandef(rdev, info->extack, info->attrs,
-					    &params->chandef);
+		err = nl80211_parse_chandef(rdev, info, &params->chandef);
 		if (err)
 			goto out;
 	} else if (wdev->valid_links) {
@@ -11377,7 +11314,7 @@ static int nl80211_start_radar_detection(struct sk_buff *skb,
 	if (dfs_region == NL80211_DFS_UNSET)
 		return -EINVAL;
 
-	err = nl80211_parse_chandef(rdev, info->extack, info->attrs, &chandef);
+	err = nl80211_parse_chandef(rdev, info, &chandef);
 	if (err)
 		return err;
 
@@ -11465,7 +11402,7 @@ static int nl80211_notify_radar_detection(struct sk_buff *skb,
 		return -EINVAL;
 	}
 
-	err = nl80211_parse_chandef(rdev, info->extack, info->attrs, &chandef);
+	err = nl80211_parse_chandef(rdev, info, &chandef);
 	if (err) {
 		GENL_SET_ERR_MSG(info, "Unable to extract chandef info");
 		return err;
@@ -11650,8 +11587,7 @@ static int nl80211_channel_switch(struct sk_buff *skb, struct genl_info *info)
 		goto free;
 
 skip_beacons:
-	err = nl80211_parse_chandef(rdev, info->extack, info->attrs,
-				    &params.chandef);
+	err = nl80211_parse_chandef(rdev, info, &params.chandef);
 	if (err)
 		goto free;
 
@@ -12637,9 +12573,9 @@ static int nl80211_associate(struct sk_buff *skb, struct genl_info *info)
 			goto free;
 		}
 
-		if (info->attrs[NL80211_ATTR_EXT_MLD_CAPA_AND_OPS])
+		if (info->attrs[NL80211_ATTR_ASSOC_MLD_EXT_CAPA_OPS])
 			req.ext_mld_capa_ops =
-				nla_get_u16(info->attrs[NL80211_ATTR_EXT_MLD_CAPA_AND_OPS]);
+				nla_get_u16(info->attrs[NL80211_ATTR_ASSOC_MLD_EXT_CAPA_OPS]);
 	} else {
 		if (req.link_id >= 0)
 			return -EINVAL;
@@ -12650,7 +12586,7 @@ static int nl80211_associate(struct sk_buff *skb, struct genl_info *info)
 			return PTR_ERR(req.bss);
 		ap_addr = req.bss->bssid;
 
-		if (info->attrs[NL80211_ATTR_EXT_MLD_CAPA_AND_OPS])
+		if (info->attrs[NL80211_ATTR_ASSOC_MLD_EXT_CAPA_OPS])
 			return -EINVAL;
 	}
 
@@ -12872,8 +12808,7 @@ static int nl80211_join_ibss(struct sk_buff *skb, struct genl_info *info)
 		ibss.ie_len = nla_len(info->attrs[NL80211_ATTR_IE]);
 	}
 
-	err = nl80211_parse_chandef(rdev, info->extack, info->attrs,
-				    &ibss.chandef);
+	err = nl80211_parse_chandef(rdev, info, &ibss.chandef);
 	if (err)
 		return err;
 
@@ -13871,7 +13806,7 @@ static int nl80211_remain_on_channel(struct sk_buff *skb,
 	    duration > rdev->wiphy.max_remain_on_channel_duration)
 		return -EINVAL;
 
-	err = nl80211_parse_chandef(rdev, info->extack, info->attrs, &chandef);
+	err = nl80211_parse_chandef(rdev, info, &chandef);
 	if (err)
 		return err;
 
@@ -14087,8 +14022,7 @@ static int nl80211_tx_mgmt(struct sk_buff *skb, struct genl_info *info)
 	 */
 	chandef.chan = NULL;
 	if (info->attrs[NL80211_ATTR_WIPHY_FREQ]) {
-		err = nl80211_parse_chandef(rdev, info->extack, info->attrs,
-					    &chandef);
+		err = nl80211_parse_chandef(rdev, info, &chandef);
 		if (err)
 			return err;
 	}
@@ -14490,8 +14424,7 @@ static int nl80211_join_ocb(struct sk_buff *skb, struct genl_info *info)
 	struct ocb_setup setup = {};
 	int err;
 
-	err = nl80211_parse_chandef(rdev, info->extack, info->attrs,
-				    &setup.chandef);
+	err = nl80211_parse_chandef(rdev, info, &setup.chandef);
 	if (err)
 		return err;
 
@@ -14566,8 +14499,7 @@ static int nl80211_join_mesh(struct sk_buff *skb, struct genl_info *info)
 		cfg.auto_open_plinks = false;
 
 	if (info->attrs[NL80211_ATTR_WIPHY_FREQ]) {
-		err = nl80211_parse_chandef(rdev, info->extack, info->attrs,
-					    &setup.chandef);
+		err = nl80211_parse_chandef(rdev, info, &setup.chandef);
 		if (err)
 			return err;
 	} else {
@@ -16452,224 +16384,6 @@ nla_put_failure:
 }
 EXPORT_SYMBOL(cfg80211_nan_func_terminated);
 
-void cfg80211_nan_sched_update_done(struct wireless_dev *wdev, bool success,
-				    gfp_t gfp)
-{
-	struct wiphy *wiphy = wdev->wiphy;
-	struct cfg80211_registered_device *rdev = wiphy_to_rdev(wiphy);
-	struct sk_buff *msg;
-	void *hdr;
-
-	trace_cfg80211_nan_sched_update_done(wiphy, wdev, success);
-
-	/* Can happen if we stopped NAN */
-	if (!wdev->u.nan.sched_update_pending)
-		return;
-
-	wdev->u.nan.sched_update_pending = false;
-
-	if (!wdev->owner_nlportid)
-		return;
-
-	msg = nlmsg_new(NLMSG_DEFAULT_SIZE, gfp);
-	if (!msg)
-		return;
-
-	hdr = nl80211hdr_put(msg, 0, 0, 0, NL80211_CMD_NAN_SCHED_UPDATE_DONE);
-	if (!hdr)
-		goto nla_put_failure;
-
-	if (nla_put_u32(msg, NL80211_ATTR_WIPHY, rdev->wiphy_idx) ||
-	    nla_put_u64_64bit(msg, NL80211_ATTR_WDEV, wdev_id(wdev),
-			      NL80211_ATTR_PAD) ||
-	    (success &&
-	     nla_put_flag(msg, NL80211_ATTR_NAN_SCHED_UPDATE_SUCCESS)))
-		goto nla_put_failure;
-
-	genlmsg_end(msg, hdr);
-
-	genlmsg_unicast(wiphy_net(wiphy), msg, wdev->owner_nlportid);
-
-	return;
-
-nla_put_failure:
-	nlmsg_free(msg);
-}
-EXPORT_SYMBOL(cfg80211_nan_sched_update_done);
-
-static int nl80211_parse_nan_channel(struct cfg80211_registered_device *rdev,
-				     struct nlattr *channel,
-				     struct genl_info *info,
-				     struct cfg80211_nan_local_sched *sched,
-				     u8 index)
-{
-	struct nlattr **channel_parsed __free(kfree) = NULL;
-	struct cfg80211_chan_def chandef;
-	u8 n_rx_nss;
-	int ret;
-
-	channel_parsed = kcalloc(NL80211_ATTR_MAX + 1, sizeof(*channel_parsed),
-				 GFP_KERNEL);
-	if (!channel_parsed)
-		return -ENOMEM;
-
-	ret = nla_parse_nested(channel_parsed, NL80211_ATTR_MAX, channel, NULL,
-			       info->extack);
-	if (ret)
-		return ret;
-
-	ret = nl80211_parse_chandef(rdev, info->extack, channel_parsed,
-				    &chandef);
-	if (ret)
-		return ret;
-
-	if (chandef.chan->band == NL80211_BAND_6GHZ) {
-		NL_SET_ERR_MSG(info->extack,
-			       "6 GHz band is not supported");
-		return -EOPNOTSUPP;
-	}
-
-	if (!cfg80211_reg_can_beacon(&rdev->wiphy, &chandef,
-				     NL80211_IFTYPE_NAN)) {
-		NL_SET_ERR_MSG_ATTR(info->extack, channel,
-				    "Channel in NAN schedule is not allowed for NAN operation");
-		return -EINVAL;
-	}
-
-	for (int i = 0; i < index; i++) {
-		if (cfg80211_chandef_compatible(&sched->nan_channels[i].chandef,
-						&chandef)) {
-			NL_SET_ERR_MSG_ATTR(info->extack, channel,
-					    "Channels in NAN schedule must be mutually incompatible");
-			return -EINVAL;
-		}
-	}
-
-	if (!channel_parsed[NL80211_ATTR_NAN_CHANNEL_ENTRY])
-		return -EINVAL;
-
-	sched->nan_channels[index].channel_entry =
-		nla_data(channel_parsed[NL80211_ATTR_NAN_CHANNEL_ENTRY]);
-
-	if (!channel_parsed[NL80211_ATTR_NAN_RX_NSS])
-		return -EINVAL;
-
-	sched->nan_channels[index].rx_nss =
-		nla_get_u8(channel_parsed[NL80211_ATTR_NAN_RX_NSS]);
-
-	n_rx_nss = u8_get_bits(rdev->wiphy.nan_capa.n_antennas, 0x03);
-	if (sched->nan_channels[index].rx_nss > n_rx_nss ||
-	    !sched->nan_channels[index].rx_nss) {
-		NL_SET_ERR_MSG_ATTR(info->extack, channel,
-				    "Invalid RX NSS in NAN channel definition");
-		return -EINVAL;
-	}
-
-	sched->nan_channels[index].chandef = chandef;
-
-	return 0;
-}
-
-static bool nl80211_nan_is_sched_empty(struct cfg80211_nan_local_sched *sched)
-{
-	if (!sched->n_channels)
-		return true;
-
-	for (int i = 0; i < ARRAY_SIZE(sched->schedule); i++) {
-		if (sched->schedule[i] != NL80211_NAN_SCHED_NOT_AVAIL_SLOT)
-			return false;
-	}
-
-	return true;
-}
-
-static int nl80211_nan_set_local_sched(struct sk_buff *skb,
-				       struct genl_info *info)
-{
-	struct cfg80211_registered_device *rdev = info->user_ptr[0];
-	struct cfg80211_nan_local_sched *sched __free(kfree) = NULL;
-	struct wireless_dev *wdev = info->user_ptr[1];
-	int rem, i = 0, n_channels = 0;
-	struct nlattr *channel;
-	bool sched_empty;
-
-	if (wdev->iftype != NL80211_IFTYPE_NAN)
-		return -EOPNOTSUPP;
-
-	if (!wdev_running(wdev))
-		return -ENOTCONN;
-
-	if (!info->attrs[NL80211_ATTR_NAN_TIME_SLOTS])
-		return -EINVAL;
-
-	/* First count how many channel attributes we got */
-	nlmsg_for_each_attr_type(channel, NL80211_ATTR_NAN_CHANNEL,
-				 info->nlhdr, GENL_HDRLEN, rem)
-		n_channels++;
-
-	sched = kzalloc(struct_size(sched, nan_channels, n_channels),
-			GFP_KERNEL);
-	if (!sched)
-		return -ENOMEM;
-
-	sched->n_channels = n_channels;
-
-	nlmsg_for_each_attr_type(channel, NL80211_ATTR_NAN_CHANNEL,
-				 info->nlhdr, GENL_HDRLEN, rem) {
-		int ret = nl80211_parse_nan_channel(rdev, channel, info, sched,
-						    i);
-
-		if (ret)
-			return ret;
-		i++;
-	}
-
-	memcpy(sched->schedule,
-	       nla_data(info->attrs[NL80211_ATTR_NAN_TIME_SLOTS]),
-	       nla_len(info->attrs[NL80211_ATTR_NAN_TIME_SLOTS]));
-
-	for (int slot = 0; slot < ARRAY_SIZE(sched->schedule); slot++) {
-		if (sched->schedule[slot] != NL80211_NAN_SCHED_NOT_AVAIL_SLOT &&
-		    sched->schedule[slot] >= sched->n_channels) {
-			NL_SET_ERR_MSG(info->extack,
-				       "Invalid time slot in NAN schedule");
-			return -EINVAL;
-		}
-	}
-
-	sched_empty = nl80211_nan_is_sched_empty(sched);
-
-	sched->deferred =
-		nla_get_flag(info->attrs[NL80211_ATTR_NAN_SCHED_DEFERRED]);
-
-	if (sched_empty) {
-		if (sched->deferred) {
-			NL_SET_ERR_MSG(info->extack,
-				       "Schedule cannot be deferred if all time slots are unavailable");
-			return -EINVAL;
-		}
-
-		if (info->attrs[NL80211_ATTR_NAN_AVAIL_BLOB]) {
-			NL_SET_ERR_MSG(info->extack,
-				       "NAN Availability blob must be empty if all time slots are unavailable");
-			return -EINVAL;
-		}
-	} else {
-		if (!info->attrs[NL80211_ATTR_NAN_AVAIL_BLOB]) {
-			NL_SET_ERR_MSG(info->extack,
-				       "NAN Availability blob attribute is required");
-			return -EINVAL;
-		}
-
-		sched->nan_avail_blob =
-			nla_data(info->attrs[NL80211_ATTR_NAN_AVAIL_BLOB]);
-		sched->nan_avail_blob_len =
-			nla_len(info->attrs[NL80211_ATTR_NAN_AVAIL_BLOB]);
-	}
-
-	return cfg80211_nan_set_local_schedule(rdev, wdev, sched);
-}
-
 static int nl80211_get_protocol_features(struct sk_buff *skb,
 					 struct genl_info *info)
 {
@@ -17260,7 +16974,7 @@ static int nl80211_tdls_channel_switch(struct sk_buff *skb,
 	    !info->attrs[NL80211_ATTR_OPER_CLASS])
 		return -EINVAL;
 
-	err = nl80211_parse_chandef(rdev, info->extack, info->attrs, &chandef);
+	err = nl80211_parse_chandef(rdev, info, &chandef);
 	if (err)
 		return err;
 
@@ -17833,18 +17547,14 @@ static int nl80211_color_change(struct sk_buff *skb, struct genl_info *info)
 	params.count = nla_get_u8(info->attrs[NL80211_ATTR_COLOR_CHANGE_COUNT]);
 	params.color = nla_get_u8(info->attrs[NL80211_ATTR_COLOR_CHANGE_COLOR]);
 
-	params.link_id = nl80211_link_id(info->attrs);
-	if (!wdev->links[params.link_id].ap.beacon_interval)
-		return -EINVAL;
+	err = nl80211_parse_beacon(rdev, info->attrs, &params.beacon_next,
+				   info->extack);
+	if (err)
+		return err;
 
 	tb = kzalloc_objs(*tb, NL80211_ATTR_MAX + 1);
 	if (!tb)
 		return -ENOMEM;
-
-	err = nl80211_parse_beacon(rdev, info->attrs, &params.beacon_next,
-				   info->extack);
-	if (err)
-		goto out;
 
 	err = nla_parse_nested(tb, NL80211_ATTR_MAX,
 			       info->attrs[NL80211_ATTR_COLOR_CHANGE_ELEMS],
@@ -17910,6 +17620,7 @@ static int nl80211_color_change(struct sk_buff *skb, struct genl_info *info)
 			goto out;
 	}
 
+	params.link_id = nl80211_link_id(info->attrs);
 	err = rdev_color_change(rdev, dev, &params);
 
 out:
@@ -18238,9 +17949,9 @@ static int nl80211_assoc_ml_reconf(struct sk_buff *skb, struct genl_info *info)
 		goto out;
 	}
 
-	if (info->attrs[NL80211_ATTR_EXT_MLD_CAPA_AND_OPS])
+	if (info->attrs[NL80211_ATTR_ASSOC_MLD_EXT_CAPA_OPS])
 		req.ext_mld_capa_ops =
-			nla_get_u16(info->attrs[NL80211_ATTR_EXT_MLD_CAPA_AND_OPS]);
+			nla_get_u16(info->attrs[NL80211_ATTR_ASSOC_MLD_EXT_CAPA_OPS]);
 
 	err = cfg80211_assoc_ml_reconf(rdev, dev, &req);
 
@@ -19476,12 +19187,6 @@ static const struct genl_small_ops nl80211_small_ops[] = {
 		.flags = GENL_UNS_ADMIN_PERM,
 		.internal_flags = IFLAGS(NL80211_FLAG_NEED_NETDEV_UP),
 	},
-	{
-		.cmd = NL80211_CMD_NAN_SET_LOCAL_SCHED,
-		.doit = nl80211_nan_set_local_sched,
-		.flags = GENL_ADMIN_PERM,
-		.internal_flags = IFLAGS(NL80211_FLAG_NEED_WDEV_UP),
-	},
 };
 
 static struct genl_family nl80211_fam __ro_after_init = {
@@ -20429,7 +20134,7 @@ void nl80211_send_ibss_bssid(struct cfg80211_registered_device *rdev,
 }
 
 void cfg80211_notify_new_peer_candidate(struct net_device *dev, const u8 *addr,
-					const u8 *ie, size_t ie_len,
+					const u8 *ie, u8 ie_len,
 					int sig_dbm, gfp_t gfp)
 {
 	struct wireless_dev *wdev = dev->ieee80211_ptr;

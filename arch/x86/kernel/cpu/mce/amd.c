@@ -862,7 +862,7 @@ static void amd_deferred_error_interrupt(void)
 
 void mce_amd_handle_storm(unsigned int bank, bool on)
 {
-	threshold_restart_bank(bank, !on);
+	threshold_restart_bank(bank, on);
 }
 
 static void amd_reset_thr_limit(unsigned int bank)
@@ -967,13 +967,13 @@ store_threshold_limit(struct threshold_block *b, const char *buf, size_t size)
 
 static ssize_t show_error_count(struct threshold_block *b, char *buf)
 {
-	struct msr val;
+	u32 lo, hi;
 
 	/* CPU might be offline by now */
-	if (rdmsrq_on_cpu(b->cpu, b->address, &val.q))
+	if (rdmsr_on_cpu(b->cpu, b->address, &lo, &hi))
 		return -ENODEV;
 
-	return sprintf(buf, "%u\n", ((val.h & THRESHOLD_MAX) -
+	return sprintf(buf, "%u\n", ((hi & THRESHOLD_MAX) -
 				     (THRESHOLD_MAX - b->threshold_limit)));
 }
 

@@ -14,16 +14,16 @@ use crate::error::to_result;
 use crate::irq::flags::Flags;
 use crate::prelude::*;
 use crate::str::CStr;
-use crate::sync::{aref::ARef, Arc};
+use crate::sync::Arc;
 
 /// The value that can be returned from a [`Handler`] or a [`ThreadedHandler`].
 #[repr(u32)]
 pub enum IrqReturn {
     /// The interrupt was not from this device or was not handled.
-    None = bindings::irqreturn::IRQ_NONE.0,
+    None = bindings::irqreturn_IRQ_NONE,
 
     /// The interrupt was handled by this device.
-    Handled = bindings::irqreturn::IRQ_HANDLED.0,
+    Handled = bindings::irqreturn_IRQ_HANDLED,
 }
 
 /// Callbacks for an IRQ handler.
@@ -54,18 +54,13 @@ impl<T: ?Sized + Handler, A: Allocator> Handler for Box<T, A> {
 /// # Invariants
 ///
 /// - `self.irq` is the same as the one passed to `request_{threaded}_irq`.
-/// - `&self` was passed to `request_{threaded}_irq` as the cookie. It is guaranteed to be unique
+/// - `cookie` was passed to `request_{threaded}_irq` as the cookie. It is guaranteed to be unique
 ///   by the type system, since each call to `new` will return a different instance of
 ///   `Registration`.
-/// - `self.handler` points to a valid instance of the handler `T` that lives at least until
-///   `Self::drop` completes.
 #[pin_data(PinnedDrop)]
 struct RegistrationInner {
     irq: u32,
-    dev: ARef<Device>,
-    handler: *const c_void,
-    #[pin]
-    _pin: PhantomPinned,
+    cookie: *mut c_void,
 }
 
 impl RegistrationInner {
@@ -82,22 +77,18 @@ impl PinnedDrop for RegistrationInner {
         //
         // Safe as per the invariants of `RegistrationInner` and:
         //
-        // - `RegistrationInner` is `!Unpin` and was initialized using
+        // - The containing struct is `!Unpin` and was initialized using
         // pin-init, so it occupied the same memory location for the entirety of
         // its lifetime.
         //
         // Notice that this will block until all handlers finish executing,
         // i.e.: at no point will &self be invalid while the handler is running.
-        unsafe {
-            bindings::free_irq(
-                self.irq,
-                core::ptr::from_mut::<Self>(self.get_unchecked_mut()).cast::<c_void>(),
-            )
-        };
+        unsafe { bindings::free_irq(self.irq, self.cookie) };
     }
 }
 
-// SAFETY: `RegistrationInner` has no interior mutability and `handler` points to a `Sync` handler.
+// SAFETY: We only use `inner` on drop, which called at most once with no
+// concurrent access.
 unsafe impl Sync for RegistrationInner {}
 
 // SAFETY: It is safe to send `RegistrationInner` across threads.
@@ -188,7 +179,7 @@ impl<'a> IrqRequest<'a> {
 ///
 /// # Invariants
 ///
-/// * We own an irq handler whose cookie is a pointer to `Self::inner`.
+/// * We own an irq handler whose cookie is a pointer to `Self`.
 #[pin_data]
 pub struct Registration<T: Handler + 'static> {
     #[pin]
@@ -215,13 +206,10 @@ impl<T: Handler + 'static> Registration<T> {
             handler <- handler,
             inner <- Devres::new(
                 request.dev,
-                try_pin_init!(&inner_this in RegistrationInner {
-                    irq: request.irq,
-                    dev: request.dev.into(),
-                    // SAFETY: `this` is a valid pointer to the `Registration` instance.
-                    handler: unsafe { &raw const (*this.as_ptr()).handler }.cast(),
-                    _pin: PhantomPinned,
-                    _: {
+                try_pin_init!(RegistrationInner {
+                    // INVARIANT: `this` is a valid pointer to the `Registration` instance
+                    cookie: this.as_ptr().cast::<c_void>(),
+                    irq: {
                         // SAFETY:
                         // - The callbacks are valid for use with request_irq.
                         // - If this succeeds, the slot is guaranteed to be valid until the
@@ -236,10 +224,11 @@ impl<T: Handler + 'static> Registration<T> {
                                 Some(handle_irq_callback::<T>),
                                 flags.into_inner(),
                                 name.as_char_ptr(),
-                                inner_this.as_ptr().cast::<c_void>(),
+                                this.as_ptr().cast::<c_void>(),
                             )
                         })?;
-                    },
+                        request.irq
+                    }
                 })
             ),
             _pin: PhantomPinned,
@@ -274,29 +263,27 @@ impl<T: Handler + 'static> Registration<T> {
 unsafe extern "C" fn handle_irq_callback<T: Handler + 'static>(
     _irq: i32,
     ptr: *mut c_void,
-) -> bindings::irqreturn_t {
-    // SAFETY: `ptr` is a pointer to `RegistrationInner` set in `Registration::new`
-    let inner = unsafe { &*(ptr as *const RegistrationInner) };
-    // SAFETY: `inner.handler` is a pointer to `T` set in `Registration::new`
-    let handler = unsafe { &*inner.handler.cast::<T>() };
+) -> c_uint {
+    // SAFETY: `ptr` is a pointer to `Registration<T>` set in `Registration::new`
+    let registration = unsafe { &*(ptr as *const Registration<T>) };
     // SAFETY: The irq callback is removed before the device is unbound, so the fact that the irq
     // callback is running implies that the device has not yet been unbound.
-    let device = unsafe { inner.dev.as_bound() };
+    let device = unsafe { registration.inner.device().as_bound() };
 
-    bindings::irqreturn_t(T::handle(handler, device) as c_uint)
+    T::handle(&registration.handler, device) as c_uint
 }
 
 /// The value that can be returned from [`ThreadedHandler::handle`].
 #[repr(u32)]
 pub enum ThreadedIrqReturn {
     /// The interrupt was not from this device or was not handled.
-    None = bindings::irqreturn::IRQ_NONE.0,
+    None = bindings::irqreturn_IRQ_NONE,
 
     /// The interrupt was handled by this device.
-    Handled = bindings::irqreturn::IRQ_HANDLED.0,
+    Handled = bindings::irqreturn_IRQ_HANDLED,
 
     /// The handler wants the handler thread to wake up.
-    WakeThread = bindings::irqreturn::IRQ_WAKE_THREAD.0,
+    WakeThread = bindings::irqreturn_IRQ_WAKE_THREAD,
 }
 
 /// Callbacks for a threaded IRQ handler.
@@ -412,7 +399,7 @@ impl<T: ?Sized + ThreadedHandler, A: Allocator> ThreadedHandler for Box<T, A> {
 ///
 /// # Invariants
 ///
-/// * We own an irq handler whose cookie is a pointer to `Self::inner`.
+/// * We own an irq handler whose cookie is a pointer to `Self`.
 #[pin_data]
 pub struct ThreadedRegistration<T: ThreadedHandler + 'static> {
     #[pin]
@@ -439,13 +426,10 @@ impl<T: ThreadedHandler + 'static> ThreadedRegistration<T> {
             handler <- handler,
             inner <- Devres::new(
                 request.dev,
-                try_pin_init!(&inner_this in RegistrationInner {
-                    irq: request.irq,
-                    dev: request.dev.into(),
-                    // SAFETY: `this` is a valid pointer to the `ThreadedRegistration` instance.
-                    handler: unsafe { &raw const (*this.as_ptr()).handler }.cast(),
-                    _pin: PhantomPinned,
-                    _: {
+                try_pin_init!(RegistrationInner {
+                    // INVARIANT: `this` is a valid pointer to the `ThreadedRegistration` instance.
+                    cookie: this.as_ptr().cast::<c_void>(),
+                    irq: {
                         // SAFETY:
                         // - The callbacks are valid for use with request_threaded_irq.
                         // - If this succeeds, the slot is guaranteed to be valid until the
@@ -461,10 +445,11 @@ impl<T: ThreadedHandler + 'static> ThreadedRegistration<T> {
                                 Some(thread_fn_callback::<T>),
                                 flags.into_inner(),
                                 name.as_char_ptr(),
-                                inner_this.as_ptr().cast::<c_void>(),
+                                this.as_ptr().cast::<c_void>(),
                             )
                         })?;
-                    },
+                        request.irq
+                    }
                 })
             ),
             _pin: PhantomPinned,
@@ -499,16 +484,14 @@ impl<T: ThreadedHandler + 'static> ThreadedRegistration<T> {
 unsafe extern "C" fn handle_threaded_irq_callback<T: ThreadedHandler + 'static>(
     _irq: i32,
     ptr: *mut c_void,
-) -> bindings::irqreturn_t {
-    // SAFETY: `ptr` is a pointer to `RegistrationInner` set in `ThreadedRegistration::new`
-    let inner = unsafe { &*(ptr as *const RegistrationInner) };
-    // SAFETY: `inner.handler` is a pointer to `T` set in `ThreadedRegistration::new`
-    let handler = unsafe { &*inner.handler.cast::<T>() };
+) -> c_uint {
+    // SAFETY: `ptr` is a pointer to `ThreadedRegistration<T>` set in `ThreadedRegistration::new`
+    let registration = unsafe { &*(ptr as *const ThreadedRegistration<T>) };
     // SAFETY: The irq callback is removed before the device is unbound, so the fact that the irq
     // callback is running implies that the device has not yet been unbound.
-    let device = unsafe { inner.dev.as_bound() };
+    let device = unsafe { registration.inner.device().as_bound() };
 
-    bindings::irqreturn_t(T::handle(handler, device) as c_uint)
+    T::handle(&registration.handler, device) as c_uint
 }
 
 /// # Safety
@@ -517,14 +500,12 @@ unsafe extern "C" fn handle_threaded_irq_callback<T: ThreadedHandler + 'static>(
 unsafe extern "C" fn thread_fn_callback<T: ThreadedHandler + 'static>(
     _irq: i32,
     ptr: *mut c_void,
-) -> bindings::irqreturn_t {
-    // SAFETY: `ptr` is a pointer to `RegistrationInner` set in `ThreadedRegistration::new`
-    let inner = unsafe { &*(ptr as *const RegistrationInner) };
-    // SAFETY: `inner.handler` is a pointer to `T` set in `ThreadedRegistration::new`
-    let handler = unsafe { &*inner.handler.cast::<T>() };
+) -> c_uint {
+    // SAFETY: `ptr` is a pointer to `ThreadedRegistration<T>` set in `ThreadedRegistration::new`
+    let registration = unsafe { &*(ptr as *const ThreadedRegistration<T>) };
     // SAFETY: The irq callback is removed before the device is unbound, so the fact that the irq
     // callback is running implies that the device has not yet been unbound.
-    let device = unsafe { inner.dev.as_bound() };
+    let device = unsafe { registration.inner.device().as_bound() };
 
-    bindings::irqreturn_t(T::handle_threaded(handler, device) as c_uint)
+    T::handle_threaded(&registration.handler, device) as c_uint
 }

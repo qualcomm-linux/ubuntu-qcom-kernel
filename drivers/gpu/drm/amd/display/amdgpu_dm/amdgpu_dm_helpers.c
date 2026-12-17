@@ -160,9 +160,6 @@ enum dc_edid_status dm_helpers_parse_edid_caps(
 	if (edid_caps->edid_hdmi)
 		populate_hdmi_info_from_connector(&connector->display_info.hdmi, edid_caps);
 
-	if (edid_caps->edid_hdmi)
-		edid_caps->qs_bit = connector->display_info.rgb_quant_range_selectable;
-
 	apply_edid_quirks(link, edid_buf, edid_caps);
 
 	sad_count = drm_edid_to_sad((struct edid *) edid->raw_edid, &sads);
@@ -229,7 +226,7 @@ fill_dc_mst_payload_table_from_drm(struct dc_link *link,
 				break;
 			}
 		}
-		/* Payload absent from HW table when never allocated: nothing to remove. */
+		ASSERT(i != copy_of_link_table.stream_count);
 	}
 
 	/* Fill payload info*/
@@ -1058,26 +1055,6 @@ void populate_hdmi_info_from_connector(struct drm_hdmi_info *hdmi, struct dc_edi
 	edid_caps->scdc_present = hdmi->scdc.supported;
 }
 
-static void dm_helpers_wait_for_edid_ready(struct dc_link *link,
-					   struct i2c_adapter *ddc)
-{
-	const unsigned int retry_count = 50;
-	const unsigned int retry_interval_ms = 20;
-	unsigned int retry;
-
-	if (!ddc || link->dpcd_caps.dongle_type !=
-			DISPLAY_DONGLE_DP_DVI_DONGLE)
-		return;
-
-	for (retry = 0; retry < retry_count; retry++) {
-		if (drm_probe_ddc(ddc))
-			return;
-
-		if (retry + 1 < retry_count)
-			msleep(retry_interval_ms);
-	}
-}
-
 enum dc_edid_status dm_helpers_read_local_edid(
 		struct dc_context *ctx,
 		struct dc_link *link,
@@ -1098,8 +1075,6 @@ enum dc_edid_status dm_helpers_read_local_edid(
 		ddc = NULL;
 	else
 		ddc = &aconnector->i2c->base;
-
-	dm_helpers_wait_for_edid_ready(link, ddc);
 
 	/* some dongles read edid incorrectly the first time,
 	 * do check sum and retry to make sure read correct edid.
@@ -1278,13 +1253,12 @@ void dm_helpers_free_gpu_mem(
 
 bool dm_helpers_dmub_outbox_interrupt_control(struct dc_context *ctx, bool enable)
 {
-	struct amdgpu_device *adev = ctx->driver_context;
 	enum dc_irq_source irq_source;
 	bool ret;
 
 	irq_source = DC_IRQ_SOURCE_DMCUB_OUTBOX;
 
-	ret = amdgpu_dm_irq_set(adev, irq_source, enable);
+	ret = dc_interrupt_set(ctx->dc, irq_source, enable);
 
 	DRM_DEBUG_DRIVER("Dmub trace irq %sabling: r=%d\n",
 			 enable ? "en" : "dis", ret);

@@ -737,7 +737,7 @@ struct aa_profile *aa_alloc_null(struct aa_profile *parent, const char *name,
 }
 
 /**
- * __aa_new_learning_profile - create or find a null-X learning profile
+ * aa_new_learning_profile - create or find a null-X learning profile
  * @parent: profile that caused this profile to be created (NOT NULL)
  * @hat: true if the null- learning profile is a hat
  * @base: name to base the null profile off of
@@ -754,9 +754,8 @@ struct aa_profile *aa_alloc_null(struct aa_profile *parent, const char *name,
  *
  * Returns: new refcounted profile else NULL on failure
  */
-struct aa_profile *__aa_new_learning_profile(struct aa_profile *parent,
-					     bool hat, const char *base,
-					     gfp_t gfp)
+struct aa_profile *aa_new_learning_profile(struct aa_profile *parent, bool hat,
+					   const char *base, gfp_t gfp)
 {
 	struct aa_profile *p, *profile;
 	const char *bname;
@@ -764,7 +763,6 @@ struct aa_profile *__aa_new_learning_profile(struct aa_profile *parent,
 	size_t name_sz;
 
 	AA_BUG(!parent);
-	AA_BUG(!mutex_is_locked(&parent->ns->lock));
 
 	if (base) {
 		name_sz = strlen(parent->base.hname) + 8 + strlen(base);
@@ -798,6 +796,7 @@ name:
 	if (hat)
 		profile->label.flags |= FLAG_HAT;
 
+	mutex_lock_nested(&profile->ns->lock, profile->ns->level);
 	p = __find_child(&parent->base.profiles, bname);
 	if (p) {
 		aa_free_profile(profile);
@@ -805,6 +804,7 @@ name:
 	} else {
 		__add_profile(&parent->base.profiles, profile);
 	}
+	mutex_unlock(&profile->ns->lock);
 
 	/* refcount released by caller */
 out:
@@ -816,18 +816,6 @@ fail:
 	kfree(name);
 	aa_free_profile(profile);
 	return NULL;
-}
-
-struct aa_profile *aa_new_learning_profile(struct aa_profile *parent, bool hat,
-					   const char *base, gfp_t gfp)
-{
-	struct aa_profile *profile;
-
-	mutex_lock_nested(&parent->ns->lock, parent->ns->level);
-	profile = __aa_new_learning_profile(parent, hat, base, gfp);
-	mutex_unlock(&parent->ns->lock);
-
-	return profile;
 }
 
 /**
@@ -1208,7 +1196,6 @@ ssize_t aa_replace_profiles(struct aa_ns *policy_ns, struct aa_label *label,
 	struct aa_loaddata *rawdata_ent;
 	const char *op;
 	ssize_t count, error;
-	bool rawdata_created = false;
 	LIST_HEAD(lh);
 
 	op = mask & AA_MAY_REPLACE_POLICY ? OP_PROF_REPL : OP_PROF_LOAD;
@@ -1348,7 +1335,6 @@ ssize_t aa_replace_profiles(struct aa_ns *policy_ns, struct aa_label *label,
 			ent = NULL;
 			goto fail_lock;
 		}
-		rawdata_created = true;
 	}
 	list_for_each_entry(ent, &lh, list) {
 		if (!ent->old) {
@@ -1445,20 +1431,6 @@ out:
 	return udata_sz;
 
 fail_lock:
-	/*
-	 * Remove fs entries created by this load. Nothing else references
-	 * them yet, and leaving them behind would leak the new profiles
-	 * (their dents pin the proxy) and make the next load at the same,
-	 * unbumped ns revision fail with -EEXIST on its raw_data dir.
-	 * ensure children (which are at the end of the list are removed
-	 * before their parent
-	 */
-	list_for_each_entry_reverse(tmp, &lh, list) {
-		if (!tmp->old)
-			__aafs_profile_rmdir(tmp->new);
-	}
-	if (rawdata_created)
-		__aa_fs_remove_rawdata(udata);
 	mutex_unlock(&ns->lock);
 
 	/* audit cause of failure */
@@ -1480,9 +1452,6 @@ fail:
 	}
 	list_for_each_entry_safe(ent, tmp, &lh, list) {
 		list_del_init(&ent->list);
-		/* new was never added to the policy tree */
-		aa_put_unpublished_profile(ent->new);
-		ent->new = NULL;
 		aa_load_ent_free(ent);
 	}
 

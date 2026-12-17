@@ -751,9 +751,18 @@
 };
 
 &pmk8280_rtc {
-	qcom,uefi-rtc-info;
+	nvmem-cells = <&rtc_offset>;
+	nvmem-cell-names = "offset";
 
 	status = "okay";
+};
+
+&pmk8280_sdam_6 {
+	status = "okay";
+
+	rtc_offset: rtc-offset@bc {
+		reg = <0xbc 0x4>;
+	};
 };
 
 &pmk8280_vadc {
@@ -982,8 +991,8 @@
 };
 
 &usb_0_qmpphy {
-	vdda-phy-supply = <&vreg_l9d>;
-	vdda-pll-supply = <&vreg_l4d>;
+	vdda-phy-supply = <&vreg_l4d>;
+	vdda-pll-supply = <&vreg_l9d>;
 
 	orientation-switch;
 
@@ -1019,8 +1028,8 @@
 };
 
 &usb_1_qmpphy {
-	vdda-phy-supply = <&vreg_l4b>;
-	vdda-pll-supply = <&vreg_l3b>;
+	vdda-phy-supply = <&vreg_l3b>;
+	vdda-pll-supply = <&vreg_l4b>;
 
 	orientation-switch;
 

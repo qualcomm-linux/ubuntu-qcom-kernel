@@ -61,6 +61,8 @@
 #define ADSP_MMAP_HEAP_ADDR  4
 /* MAP static DMA buffer on DSP User PD */
 #define ADSP_MMAP_DMA_BUFFER  6
+/* Add memory to static PD pool protection thru hypervisor */
+#define ADSP_MMAP_REMOTE_HEAP_ADDR  8
 /* Add memory to userPD pool, for user heap */
 #define ADSP_MMAP_ADD_PAGES 0x1000
 /* Add memory to userPD pool, for LLC heap */
@@ -308,12 +310,10 @@ struct fastrpc_channel_ctx {
 	bool valid_attributes;
 	/* Flag if audio PD init mem was allocated */
 	bool audio_init_mem;
-	/* Audio PD reserved remote heap region */
-	phys_addr_t remote_heap_addr;
-	u64 remote_heap_size;
 	u32 dsp_attributes[FASTRPC_MAX_DSP_ATTRIBUTES];
 	struct fastrpc_device *secure_fdevice;
 	struct fastrpc_device *fdevice;
+	struct fastrpc_buf *remote_heap;
 	struct list_head invoke_interrupted_mmaps;
 	bool secure;
 	bool unsigned_support;
@@ -973,7 +973,7 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 		dev_dbg(sess->dev, "Bad size passed len 0x%llx map size 0x%llx\n",
 				len, map->size);
 		err = -EINVAL;
-		goto get_err;
+		goto map_err;
 	}
 	map->va = sg_virt(map->table->sgl);
 	map->len = len;
@@ -996,7 +996,7 @@ static int fastrpc_map_attach(struct fastrpc_user *fl, int fd,
 			dev_err(sess->dev,
 				"Failed to assign memory with dma_addr %pad size 0x%llx err %d\n",
 				&map->dma_addr, map->len, err);
-			goto get_err;
+			goto map_err;
 		}
 	}
 	spin_lock(&fl->lock);
@@ -1588,14 +1588,6 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 	} inbuf;
 	u32 sc;
 	unsigned long flags;
-	bool sent_heap = false;
-
-	if (!cctx->remote_heap_addr || !cctx->remote_heap_size) {
-		err = -ENOMEM;
-		dev_err(fl->sctx->dev,
-			"remote heap memory region is not added\n");
-		return err;
-	}
 
 	args = kzalloc_objs(*args, FASTRPC_CREATE_STATIC_PROCESS_NARGS);
 	if (!args)
@@ -1630,20 +1622,20 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 	args[1].length = inbuf.namelen;
 	args[1].fd = -1;
 
-	/*
-	 * Audio PD is a static PD and retains the remote heap
-	 * information across daemon restarts. Therefore only
-	 * the first attach should provide heap information to
-	 * DSP. Subsequent attaches reuse the previously
-	 * initialized memory pool.
-	 */
 	spin_lock_irqsave(&cctx->lock, flags);
-	if (!cctx->audio_init_mem) {
-		pages[0].addr = cctx->remote_heap_addr;
-		pages[0].size = cctx->remote_heap_size;
-		cctx->audio_init_mem = true;
+	if (!fl->cctx->audio_init_mem) {
+		if (!fl->cctx->remote_heap ||
+		    !fl->cctx->remote_heap->dma_addr ||
+		    !fl->cctx->remote_heap->size) {
+			spin_unlock_irqrestore(&cctx->lock, flags);
+			err = -ENOMEM;
+			goto err;
+		}
+
+		pages[0].addr = fl->cctx->remote_heap->dma_addr;
+		pages[0].size = fl->cctx->remote_heap->size;
+		fl->cctx->audio_init_mem = true;
 		inbuf.pageslen = 1;
-		sent_heap = true;
 	} else {
 		pages[0].addr = 0;
 		pages[0].size = 0;
@@ -1666,11 +1658,7 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 
 	return 0;
 err_invoke:
-	if (sent_heap) {
-		spin_lock_irqsave(&cctx->lock, flags);
-		cctx->audio_init_mem = false;
-		spin_unlock_irqrestore(&cctx->lock, flags);
-	}
+	fl->cctx->audio_init_mem = false;
 	kfree(name);
 err:
 	kfree(args);
@@ -2193,7 +2181,7 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 	if (copy_from_user(&req, argp, sizeof(req)))
 		return -EFAULT;
 
-	if (req.flags != ADSP_MMAP_ADD_PAGES) {
+	if (req.flags != ADSP_MMAP_ADD_PAGES && req.flags != ADSP_MMAP_REMOTE_HEAP_ADDR) {
 		dev_err(dev, "flag not supported 0x%x\n", req.flags);
 
 		return -EINVAL;
@@ -2204,7 +2192,10 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 		return -EINVAL;
 	}
 
-	err = fastrpc_buf_alloc(fl, dev, req.size, &buf);
+	if (req.flags == ADSP_MMAP_REMOTE_HEAP_ADDR)
+		err = fastrpc_remote_heap_alloc(fl, dev, req.size, &buf);
+	else
+		err = fastrpc_buf_alloc(fl, dev, req.size, &buf);
 
 	if (err) {
 		dev_err(dev, "failed to allocate buffer\n");
@@ -2242,6 +2233,20 @@ static int fastrpc_req_mmap(struct fastrpc_user *fl, char __user *argp)
 
 	/* let the client know the address to use */
 	req.vaddrout = rsp_msg.vaddr;
+
+	/* Add memory to static PD pool, protection thru hypervisor */
+	if (req.flags == ADSP_MMAP_REMOTE_HEAP_ADDR && fl->cctx->vmcount) {
+		u64 src_perms = BIT(QCOM_SCM_VMID_HLOS);
+
+		err = qcom_scm_assign_mem(buf->dma_addr, (u64)buf->size,
+			&src_perms, fl->cctx->vmperms, fl->cctx->vmcount);
+		if (err) {
+			dev_err(fl->sctx->dev,
+				"Failed to assign memory dma_addr %pad size 0x%llx err %d",
+				&buf->dma_addr, buf->size, err);
+			goto err_assign;
+		}
+	}
 
 	spin_lock(&fl->lock);
 	list_add_tail(&buf->node, &fl->mmaps);
@@ -2611,21 +2616,9 @@ static const struct fastrpc_soc_data default_soc_data = {
 	.dma_addr_bits_default = 32,
 };
 
-/* rpmsg device node -> glink-edge -> remoteproc */
-static struct device_node *fastrpc_get_rproc_node(struct device_node *np)
-{
-	struct device_node *edge, *rproc;
-
-	edge = of_get_parent(np);
-	rproc = of_get_parent(edge);
-	of_node_put(edge);
-
-	return rproc;
-}
-
 static int fastrpc_remote_heap_map(struct device *rdev,
 				   struct device_node *rproc_node,
-				   phys_addr_t addr, u64 size)
+				   struct fastrpc_buf *heap)
 {
 	struct platform_device *rproc_pdev;
 	struct iommu_domain *domain;
@@ -2644,24 +2637,24 @@ static int fastrpc_remote_heap_map(struct device *rdev,
 		return -ENODEV;
 	}
 
-	ret = iommu_map(domain, addr, addr, size,
+	ret = iommu_map(domain, heap->dma_addr, heap->dma_addr, heap->size,
 			IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
 	if (ret)
-		dev_err(rdev, "failed to map remote heap phys=%pa size=%#llx err=%d\n",
-			&addr, size, ret);
+		dev_err(rdev, "failed to map remote heap phys=0x%llx size=0x%llx err=%d\n",
+			heap->dma_addr, heap->size, ret);
 
 	put_device(&rproc_pdev->dev);
 	return ret;
 }
 
 static void fastrpc_remote_heap_unmap(struct rpmsg_device *rpdev,
-				      phys_addr_t addr, u64 size)
+				      struct fastrpc_buf *heap)
 {
 	struct device_node *rproc_node;
 	struct platform_device *rproc_pdev;
 	struct iommu_domain *domain;
 
-	rproc_node = fastrpc_get_rproc_node(rpdev->dev.of_node);
+	rproc_node = of_get_parent(of_get_parent(rpdev->dev.of_node));
 	if (!rproc_node)
 		return;
 
@@ -2672,65 +2665,9 @@ static void fastrpc_remote_heap_unmap(struct rpmsg_device *rpdev,
 
 	domain = iommu_get_domain_for_dev(&rproc_pdev->dev);
 	if (domain)
-		iommu_unmap(domain, addr, size);
+		iommu_unmap(domain, heap->dma_addr, heap->size);
 
 	put_device(&rproc_pdev->dev);
-}
-
-static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
-				     struct device *rdev, u32 domain_id)
-{
-	struct device_node *rproc_node;
-	struct resource res;
-	u64 src_perms;
-	int err;
-
-	/* Only SDSP and ADSP domains use a reserved remote heap region */
-	if (domain_id != SDSP_DOMAIN_ID && domain_id != ADSP_DOMAIN_ID)
-		return 0;
-
-	err = of_reserved_mem_region_to_resource(rdev->of_node, 0, &res);
-	if (err) {
-		/*
-		 * The reserved-memory region is optional at probe time. For
-		 * the Audio PD (ADSP) domain its absence is validated later in
-		 * fastrpc_init_create_static_process(), so keep probing here.
-		 */
-		return 0;
-	}
-
-	/*
-	 * Audio PD (ADSP) is a static PD: cache the region so its lifetime
-	 * is tied to the rpmsg channel instead of being controlled by
-	 * userspace.
-	 */
-	if (domain_id == ADSP_DOMAIN_ID) {
-		cctx->remote_heap_addr = res.start;
-		cctx->remote_heap_size = resource_size(&res);
-	}
-
-	if (cctx->has_iommu) {
-		if (domain_id != ADSP_DOMAIN_ID)
-			return 0;
-
-		rproc_node = fastrpc_get_rproc_node(rdev->of_node);
-		err = fastrpc_remote_heap_map(rdev, rproc_node,
-					      cctx->remote_heap_addr,
-					      cctx->remote_heap_size);
-		of_node_put(rproc_node);
-		if (err) {
-			cctx->remote_heap_addr = 0;
-			cctx->remote_heap_size = 0;
-		}
-		return err;
-	}
-
-	if (!cctx->vmcount)
-		return 0;
-
-	src_perms = BIT(QCOM_SCM_VMID_HLOS);
-	return qcom_scm_assign_mem(res.start, resource_size(&res), &src_perms,
-				  cctx->vmperms, cctx->vmcount);
 }
 
 static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
@@ -2781,14 +2718,53 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 		}
 	}
 
-	rproc_node = fastrpc_get_rproc_node(rdev->of_node);
+	rproc_node = of_get_parent(of_get_parent(rdev->of_node));
 	if (rproc_node)
 		data->has_iommu = of_property_present(rproc_node, "iommus");
-	of_node_put(rproc_node);
 
-	err = fastrpc_init_reserved_mem(data, rdev, domain_id);
-	if (err)
-		goto err_free_data;
+	if (domain_id == SDSP_DOMAIN_ID || domain_id == ADSP_DOMAIN_ID) {
+		struct resource res;
+
+		err = of_reserved_mem_region_to_resource(rdev->of_node, 0, &res);
+		if (!err) {
+			if (domain_id == ADSP_DOMAIN_ID) {
+				data->remote_heap =
+					kzalloc_obj(*data->remote_heap, GFP_KERNEL);
+				if (!data->remote_heap) {
+					err = -ENOMEM;
+					goto err_put_node;
+				}
+
+				data->remote_heap->dma_addr = res.start;
+				data->remote_heap->size = resource_size(&res);
+
+
+				if (data->has_iommu) {
+					err = fastrpc_remote_heap_map(rdev,
+							rproc_node,
+							data->remote_heap);
+					if (err) {
+						kfree(data->remote_heap);
+						data->remote_heap = NULL;
+						goto err_put_node;
+					}
+				}
+			}
+			if (!data->has_iommu) {
+				u64 src_perms = BIT(QCOM_SCM_VMID_HLOS);
+
+				err = qcom_scm_assign_mem(res.start,
+							resource_size(&res),
+							&src_perms,
+							data->vmperms,
+							data->vmcount);
+				if (err)
+					goto err_put_node;
+			}
+		}
+	}
+	of_node_put(rproc_node);
+	rproc_node = NULL;
 
 	secure_dsp = !(of_property_read_bool(rdev->of_node, "qcom,non-secure-domain"));
 	data->secure = secure_dsp;
@@ -2845,6 +2821,9 @@ err_deregister_fdev:
 	if (data->secure_fdevice)
 		misc_deregister(&data->secure_fdevice->miscdev);
 
+err_put_node:
+	of_node_put(rproc_node);
+
 err_free_data:
 	kfree(data);
 	return err;
@@ -2868,6 +2847,7 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	struct fastrpc_buf *buf, *b;
 	struct fastrpc_user *user;
 	unsigned long flags;
+	int err;
 
 	/* No invocations past this point */
 	spin_lock_irqsave(&cctx->lock, flags);
@@ -2885,27 +2865,29 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	list_for_each_entry_safe(buf, b, &cctx->invoke_interrupted_mmaps, node)
 		list_del(&buf->node);
 
-	if (cctx->remote_heap_size && cctx->has_iommu) {
-		fastrpc_remote_heap_unmap(rpdev, cctx->remote_heap_addr,
-					  cctx->remote_heap_size);
-	} else if (cctx->remote_heap_size && cctx->vmcount) {
-		u64 src_perms = 0;
-		int err, i;
-		struct qcom_scm_vmperm dst_perms;
+	if (cctx->remote_heap) {
+		if (cctx->has_iommu) {
+			fastrpc_remote_heap_unmap(rpdev, cctx->remote_heap);
+			kfree(cctx->remote_heap);
+			cctx->remote_heap = NULL;
+		} else if (cctx->vmcount) {
+			u64 src_perms = 0;
+			struct qcom_scm_vmperm dst_perms;
 
-		for (i = 0; i < cctx->vmcount; i++)
-			src_perms |= BIT(cctx->vmperms[i].vmid);
+			for (u32 i = 0; i < cctx->vmcount; i++)
+				src_perms |= BIT(cctx->vmperms[i].vmid);
 
-		dst_perms.vmid = QCOM_SCM_VMID_HLOS;
-		dst_perms.perm = QCOM_SCM_PERM_RWX;
+			dst_perms.vmid = QCOM_SCM_VMID_HLOS;
+			dst_perms.perm = QCOM_SCM_PERM_RWX;
 
-		err = qcom_scm_assign_mem(cctx->remote_heap_addr,
-					  cctx->remote_heap_size, &src_perms,
-					  &dst_perms, 1);
-		if (err)
-			dev_err(&rpdev->dev,
-				"Failed to assign memory back to HLOS: addr %pa size %#llx err %d\n",
-				&cctx->remote_heap_addr, cctx->remote_heap_size, err);
+			err = qcom_scm_assign_mem(cctx->remote_heap->dma_addr,
+						  cctx->remote_heap->size,
+						  &src_perms, &dst_perms, 1);
+			if (!err) {
+				kfree(cctx->remote_heap);
+				cctx->remote_heap = NULL;
+			}
+		}
 	}
 
 	of_platform_depopulate(&rpdev->dev);

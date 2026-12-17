@@ -1005,8 +1005,7 @@ retry:
 
 retry_private:
 	if (1) {
-		CLASS(hbr, hbr)(&q.key);
-		auto hb = hbr.hb;
+		CLASS(hb, hb)(&q.key);
 
 		futex_q_lock(&q, hb);
 
@@ -1068,7 +1067,7 @@ retry_private:
 		 * because the thread, performing resize, will block on
 		 * hb->lock during the requeue.
 		 */
-		futex_private_hash_put(no_free_ptr(hbr.fph));
+		futex_hash_put(no_free_ptr(hb));
 
 		rt_mutex_init_waiter(&rt_waiter);
 
@@ -1149,9 +1148,11 @@ no_block:
 
 		futex_unqueue_pi(&q);
 		spin_unlock(q.lock_ptr);
-
-		/* Additional reference from futex_unlock_pi() */
-		futex_private_hash_put(q.drop_fph);
+		if (q.drop_hb_ref) {
+			CLASS(hb, hb)(&q.key);
+			/* Additional reference from futex_unlock_pi() */
+			futex_hash_put(hb);
+		}
 		goto out;
 
 out_unlock_put_key:
@@ -1207,8 +1208,7 @@ retry:
 	if (ret)
 		return ret;
 
-	CLASS(hbr, hbr)(&key);
-	auto hb = hbr.hb;
+	CLASS(hb, hb)(&key);
 	spin_lock(&hb->lock);
 retry_hb:
 
@@ -1265,9 +1265,8 @@ retry_hb:
 			 * Acquire a reference for the leaving waiter to ensure
 			 * valid futex_q::lock_ptr.
 			 */
-			if (futex_key_is_private(&key))
-				top_waiter->drop_fph = futex_private_hash(key.private.mm);
-
+			futex_hash_get(hb);
+			top_waiter->drop_hb_ref = true;
 			__futex_unqueue(top_waiter);
 			raw_spin_unlock_irq(&pi_state->pi_mutex.wait_lock);
 			goto retry_hb;

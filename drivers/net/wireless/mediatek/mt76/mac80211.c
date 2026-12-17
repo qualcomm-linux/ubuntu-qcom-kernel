@@ -681,7 +681,6 @@ mt76_alloc_device(struct device *pdev, unsigned int size,
 	dev = hw->priv;
 	dev->hw = hw;
 	dev->dev = pdev;
-	dev->init_wiphy = NULL;
 	dev->drv = drv_ops;
 	dev->dma_dev = pdev;
 
@@ -779,12 +778,6 @@ int mt76_register_device(struct mt76_dev *dev, bool vht,
 	mt76_check_sband(&dev->phy, &phy->sband_2g, NL80211_BAND_2GHZ);
 	mt76_check_sband(&dev->phy, &phy->sband_5g, NL80211_BAND_5GHZ);
 	mt76_check_sband(&dev->phy, &phy->sband_6g, NL80211_BAND_6GHZ);
-
-	if (dev->init_wiphy) {
-		ret = dev->init_wiphy(dev);
-		if (ret)
-			return ret;
-	}
 
 	if (IS_ENABLED(CONFIG_MT76_LEDS)) {
 		ret = mt76_led_init(phy);
@@ -893,7 +886,6 @@ static void mt76_rx_release_amsdu(struct mt76_phy *phy, enum mt76_rxq_id q)
 	struct sk_buff *skb = phy->rx_amsdu[q].head;
 	struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
 	struct mt76_dev *dev = phy->dev;
-	struct mt76_queue *rxq = &dev->q_rx[q];
 
 	phy->rx_amsdu[q].head = NULL;
 	phy->rx_amsdu[q].tail = NULL;
@@ -922,13 +914,6 @@ static void mt76_rx_release_amsdu(struct mt76_phy *phy, enum mt76_rxq_id q)
 			return;
 		}
 	}
-
-	/* RRO 3.0 data queue skbs are processed and completed in the context
-	 * of the indicator queue NAPI, which only polls its own skb list
-	 */
-	if (mt76_queue_is_wed_rro_data(rxq) && dev->hwrro_mode == MT76_HWRRO_V3)
-		q = MT_RXQ_RRO_IND;
-
 	__skb_queue_tail(&dev->rx_skb[q], skb);
 }
 
@@ -1040,20 +1025,6 @@ void mt76_update_survey(struct mt76_phy *phy)
 	}
 }
 EXPORT_SYMBOL_GPL(mt76_update_survey);
-
-void mt76_phy_chandef_set(struct mt76_phy *phy,
-			  struct cfg80211_chan_def *chandef)
-{
-	if (!chandef->chan)
-		return;
-
-	mt76_update_survey(phy);
-
-	phy->chandef = *chandef;
-	phy->main_chandef = *chandef;
-	phy->chan_state = mt76_channel_state(phy, chandef->chan);
-}
-EXPORT_SYMBOL_GPL(mt76_phy_chandef_set);
 
 int __mt76_set_channel(struct mt76_phy *phy, struct cfg80211_chan_def *chandef,
 		       bool offchannel)
@@ -2162,102 +2133,3 @@ u16 mt76_select_links(struct ieee80211_vif *vif, int max_active_links)
 	return sel_links;
 }
 EXPORT_SYMBOL_GPL(mt76_select_links);
-
-struct mt76_offchannel_cb_data {
-	struct mt76_phy *phy;
-	bool offchannel;
-};
-
-static void
-mt76_offchannel_send_nullfunc(struct mt76_offchannel_cb_data *data,
-			      struct ieee80211_vif *vif, int link_id)
-{
-	struct mt76_phy *phy = data->phy;
-	struct ieee80211_tx_info *info;
-	struct ieee80211_sta *sta = NULL;
-	struct ieee80211_hdr *hdr;
-	struct mt76_wcid *wcid;
-	struct sk_buff *skb;
-
-	skb = ieee80211_nullfunc_get(phy->hw, vif, link_id, true);
-	if (!skb)
-		return;
-
-	hdr = (struct ieee80211_hdr *)skb->data;
-	if (data->offchannel)
-		hdr->frame_control |= cpu_to_le16(IEEE80211_FCTL_PM);
-
-	skb->priority = 7;
-	skb_set_queue_mapping(skb, IEEE80211_AC_VO);
-
-	if (!ieee80211_tx_prepare_skb(phy->hw, vif, skb,
-				      phy->main_chandef.chan->band,
-				      &sta))
-		return;
-
-	if (sta)
-		wcid = (struct mt76_wcid *)sta->drv_priv;
-	else
-		wcid = ((struct mt76_vif_link *)vif->drv_priv)->wcid;
-
-	if (link_id >= 0) {
-		info = IEEE80211_SKB_CB(skb);
-		info->control.flags &= ~IEEE80211_TX_CTRL_MLO_LINK;
-		info->control.flags |=
-			u32_encode_bits(link_id, IEEE80211_TX_CTRL_MLO_LINK);
-	}
-
-	mt76_tx(phy, sta, wcid, skb);
-}
-
-static void
-mt76_offchannel_notify_iter(void *_data, u8 *mac, struct ieee80211_vif *vif)
-{
-	struct mt76_offchannel_cb_data *data = _data;
-	struct mt76_vif_link *mlink;
-	struct mt76_vif_data *mvif;
-	int link_id;
-
-	if (vif->type != NL80211_IFTYPE_STATION || !vif->cfg.assoc)
-		return;
-
-	mlink = (struct mt76_vif_link *)vif->drv_priv;
-	mvif = mlink->mvif;
-
-	if (!ieee80211_vif_is_mld(vif)) {
-		if (mt76_vif_link_phy(mlink) == data->phy)
-			mt76_offchannel_send_nullfunc(data, vif, -1);
-		return;
-	}
-
-	for (link_id = 0; link_id < IEEE80211_MLD_MAX_NUM_LINKS; link_id++) {
-		if (link_id == mvif->deflink_id)
-			mlink = (struct mt76_vif_link *)vif->drv_priv;
-		else
-			mlink = rcu_dereference(mvif->link[link_id]);
-		if (!mlink)
-			continue;
-		if (mt76_vif_link_phy(mlink) != data->phy)
-			continue;
-
-		mt76_offchannel_send_nullfunc(data, vif, link_id);
-	}
-}
-
-void mt76_offchannel_notify(struct mt76_phy *phy, bool offchannel)
-{
-	struct mt76_offchannel_cb_data data = {
-		.phy = phy,
-		.offchannel = offchannel,
-	};
-
-	if (!phy->num_sta)
-		return;
-
-	local_bh_disable();
-	ieee80211_iterate_active_interfaces_atomic(phy->hw,
-		IEEE80211_IFACE_ITER_NORMAL,
-		mt76_offchannel_notify_iter, &data);
-	local_bh_enable();
-}
-EXPORT_SYMBOL_GPL(mt76_offchannel_notify);

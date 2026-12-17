@@ -1565,7 +1565,7 @@ ptp_ocp_watchdog(struct timer_list *t)
 static void
 ptp_ocp_estimate_pci_timing(struct ptp_ocp *bp)
 {
-	ktime_t start, end, delay = KTIME_MAX;
+	ktime_t start, end, delay = U64_MAX;
 	u32 ctrl;
 	int i;
 
@@ -4882,7 +4882,6 @@ static struct pci_driver ptp_ocp_driver = {
 	.id_table	= ptp_ocp_pcidev_id,
 	.probe		= ptp_ocp_probe,
 	.remove		= ptp_ocp_remove,
-	.shutdown	= ptp_ocp_remove,
 };
 
 static int

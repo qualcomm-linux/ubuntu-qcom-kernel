@@ -1705,13 +1705,13 @@ static int ffs_dmabuf_transfer(struct file *file,
 	/* In the meantime, endpoint got disabled or changed. */
 	if (epfile->ep != ep) {
 		ret = -ESHUTDOWN;
-		goto err_fence_free;
+		goto err_fence_put;
 	}
 
 	usb_req = usb_ep_alloc_request(ep->ep, GFP_ATOMIC);
 	if (!usb_req) {
 		ret = -ENOMEM;
-		goto err_fence_free;
+		goto err_fence_put;
 	}
 
 	/*
@@ -1760,9 +1760,9 @@ static int ffs_dmabuf_transfer(struct file *file,
 
 	return ret;
 
-err_fence_free:
+err_fence_put:
 	spin_unlock_irq(&epfile->ffs->eps_lock);
-	kfree(fence);
+	dma_fence_put(&fence->base);
 err_resv_unlock:
 	dma_resv_unlock(dmabuf->resv);
 err_attachment_put:
@@ -1844,9 +1844,8 @@ static long ffs_epfile_ioctl(struct file *file, unsigned code,
 		break;
 	case FUNCTIONFS_ENDPOINT_DESC:
 	{
-		const struct usb_endpoint_descriptor *desc;
-		struct usb_endpoint_descriptor desc1;
 		int desc_idx;
+		struct usb_endpoint_descriptor desc1, *desc;
 
 		switch (epfile->ffs->gadget->speed) {
 		case USB_SPEED_SUPER:
@@ -1860,17 +1859,7 @@ static long ffs_epfile_ioctl(struct file *file, unsigned code,
 			desc_idx = 0;
 		}
 
-		do {
-			desc = epfile->ep->descs[desc_idx];
-		} while (!desc && --desc_idx >= 0);
-
-		if (!desc)
-			desc = epfile->ep->ep->desc;
-		if (!desc) {
-			ret = -EINVAL;
-			break;
-		}
-
+		desc = epfile->ep->descs[desc_idx];
 		memcpy(&desc1, desc, desc->bLength);
 
 		spin_unlock_irq(&epfile->ffs->eps_lock);

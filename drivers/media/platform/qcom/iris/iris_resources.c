@@ -113,7 +113,11 @@ int iris_enable_power_domains(struct iris_core *core, enum platform_pm_domain_ty
 	if (ret)
 		return ret;
 
-	return pm_runtime_resume_and_get(pd_dev);
+	ret = pm_runtime_get_sync(pd_dev);
+	if (ret < 0)
+		return ret;
+
+	return ret;
 }
 
 int iris_disable_power_domains(struct iris_core *core, enum platform_pm_domain_type pd_type)
@@ -121,7 +125,6 @@ int iris_disable_power_domains(struct iris_core *core, enum platform_pm_domain_t
 	int pd_index = iris_get_pd_index_by_type(core, pd_type);
 	struct device *pd_dev;
 	int ret;
-	int pm_ret;
 
 	if (pd_index < 0)
 		return pd_index;
@@ -129,12 +132,12 @@ int iris_disable_power_domains(struct iris_core *core, enum platform_pm_domain_t
 	pd_dev = core->pmdomain_tbl->pd_devs[pd_index];
 
 	ret = iris_opp_set_rate(core->dev, 0);
+	if (ret)
+		return ret;
 
-	pm_ret = pm_runtime_put_sync(pd_dev);
-	if (!ret)
-		ret = pm_ret;
+	pm_runtime_put_sync(pd_dev);
 
-	return ret;
+	return 0;
 }
 
 static struct clk *iris_get_clk_by_type(struct iris_core *core, enum platform_clk_type clk_type)

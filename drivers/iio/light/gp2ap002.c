@@ -342,10 +342,6 @@ static int gp2ap002_write_event_config(struct iio_dev *indio_dev,
 				       bool state)
 {
 	struct gp2ap002 *gp2ap002 = iio_priv(indio_dev);
-	int ret;
-
-	if (state == gp2ap002->enabled)
-		return 0;
 
 	if (state) {
 		/*
@@ -353,15 +349,12 @@ static int gp2ap002_write_event_config(struct iio_dev *indio_dev,
 		 * already) and reintialize the sensor by using runtime_pm
 		 * callbacks.
 		 */
-		ret = pm_runtime_resume_and_get(gp2ap002->dev);
-		if (ret)
-			return ret;
-
+		pm_runtime_get_sync(gp2ap002->dev);
+		gp2ap002->enabled = true;
 	} else {
 		pm_runtime_put_autosuspend(gp2ap002->dev);
+		gp2ap002->enabled = false;
 	}
-
-	gp2ap002->enabled = state;
 
 	return 0;
 }
@@ -580,8 +573,10 @@ static int gp2ap002_probe(struct i2c_client *client)
 	ret = devm_request_threaded_irq(dev, client->irq, NULL,
 					gp2ap002_prox_irq, IRQF_ONESHOT,
 					"gp2ap002", indio_dev);
-	if (ret)
+	if (ret) {
+		dev_err(dev, "unable to request IRQ\n");
 		goto out_put_pm;
+	}
 	gp2ap002->irq = client->irq;
 
 	/*
@@ -647,7 +642,6 @@ static int gp2ap002_runtime_suspend(struct device *dev)
 	/* Disable chip and IRQ, everything off */
 	ret = regmap_write(gp2ap002->map, GP2AP002_OPMOD, 0x00);
 	if (ret) {
-		enable_irq(gp2ap002->irq);
 		dev_err(gp2ap002->dev, "error setting up operation mode\n");
 		return ret;
 	}

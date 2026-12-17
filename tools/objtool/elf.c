@@ -23,7 +23,6 @@
 #include <linux/log2.h>
 #include <objtool/builtin.h>
 #include <objtool/elf.h>
-#include <objtool/klp.h>
 #include <objtool/warn.h>
 
 static ssize_t demangled_name_len(const char *name);
@@ -595,18 +594,6 @@ static int read_symbols(struct elf *elf)
 			return -1;
 		}
 
-		/*
-		 * "klp diff" renames the placeholder symbols of KLP relocs to
-		 * hide them from modpost.  Hide the prefix from the rest of
-		 * objtool so its many name-based heuristics (noreturns,
-		 * uaccess safe list, ...) still see the original symbol name.
-		 *
-		 * st_name is left alone, so the renamed symbol is preserved in
-		 * the output file.
-		 */
-		if (strstarts(sym->name, KLP_TOMBSTONE_PREFIX))
-			sym->name += strlen(KLP_TOMBSTONE_PREFIX);
-
 		if ((sym->sym.st_shndx > SHN_UNDEF &&
 		     sym->sym.st_shndx < SHN_LORESERVE) ||
 		    (shndx_data && sym->sym.st_shndx == SHN_XINDEX)) {
@@ -976,26 +963,6 @@ non_local:
 		return NULL;
 
 	return sym;
-}
-
-int elf_write_symbol(struct elf *elf, struct symbol *sym)
-{
-	struct section *symtab, *symtab_shndx;
-
-	symtab = find_section_by_name(elf, ".symtab");
-	if (!symtab) {
-		ERROR("no .symtab");
-		return -1;
-	}
-
-	symtab_shndx = find_section_by_name(elf, ".symtab_shndx");
-
-	if (elf_update_symbol(elf, symtab, symtab_shndx, sym))
-		return -1;
-
-	mark_sec_changed(elf, symtab, true);
-
-	return 0;
 }
 
 struct symbol *elf_create_section_symbol(struct elf *elf, struct section *sec)

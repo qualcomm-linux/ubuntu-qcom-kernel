@@ -1587,6 +1587,13 @@ static int process_sched_wakeup_event(const struct perf_tool *tool,
 	return 0;
 }
 
+static int process_sched_wakeup_ignore(const struct perf_tool *tool __maybe_unused,
+				      struct evsel *evsel __maybe_unused,
+				      struct perf_sample *sample __maybe_unused,
+				      struct machine *machine __maybe_unused)
+{
+	return 0;
+}
 
 static bool thread__has_color(struct thread *thread)
 {
@@ -1833,7 +1840,7 @@ static int map_switch_event(struct perf_sched *sched, struct evsel *evsel,
 sched_out:
 	if (sched->map.task_name) {
 		tr = thread__get_runtime(sched->curr_out_thread[this_cpu.cpu]);
-		if (tr == NULL || strcmp(tr->shortname, "") == 0)
+		if (strcmp(tr->shortname, "") == 0)
 			goto out;
 
 		if (proceed == 1)
@@ -1928,22 +1935,6 @@ typedef int (*tracepoint_handler)(const struct perf_tool *tool,
 				  struct perf_sample *sample,
 				  struct machine *machine);
 
-static struct evsel_str_handler latency_handlers[] = {
-	{ "sched:sched_switch",       process_sched_switch_event, },
-	{ "sched:sched_stat_runtime", process_sched_runtime_event, },
-	{ "sched:sched_wakeup",       process_sched_wakeup_event, },
-	{ "sched:sched_waking",       process_sched_wakeup_event, },
-	{ "sched:sched_wakeup_new",   process_sched_wakeup_event, },
-	{ "sched:sched_migrate_task", process_sched_migrate_task_event, },
-};
-
-static int process_sched_ignore(const struct perf_tool *tool __maybe_unused,
-				struct perf_sample *sample __maybe_unused,
-				struct machine *machine __maybe_unused)
-{
-	return 0;
-}
-
 static int perf_sched__process_tracepoint_sample(const struct perf_tool *tool __maybe_unused,
 						 union perf_event *event __maybe_unused,
 						 struct perf_sample *sample,
@@ -1952,23 +1943,7 @@ static int perf_sched__process_tracepoint_sample(const struct perf_tool *tool __
 {
 	int err = 0;
 
-	if (evsel->handler == NULL) {
-		evsel->handler = process_sched_ignore;
-		for (size_t i = 0; i < ARRAY_SIZE(latency_handlers); i++) {
-			if (!evsel__name_is(evsel, latency_handlers[i].name))
-				continue;
-
-			if (!strcmp(latency_handlers[i].name, "sched:sched_wakeup") &&
-			    sample->evsel->evlist &&
-			    evlist__find_tracepoint_by_name(sample->evsel->evlist, "sched:sched_waking"))
-				break;
-
-			evsel->handler = latency_handlers[i].handler;
-			break;
-		}
-	}
-
-	if (evsel->handler != process_sched_ignore) {
+	if (evsel->handler != NULL) {
 		tracepoint_handler f = evsel->handler;
 		err = f(tool, evsel, sample, machine);
 	}
@@ -2009,13 +1984,21 @@ static int perf_sched__process_comm(const struct perf_tool *tool __maybe_unused,
 
 static int perf_sched__read_events(struct perf_sched *sched)
 {
+	struct evsel_str_handler handlers[] = {
+		{ "sched:sched_switch",	      process_sched_switch_event, },
+		{ "sched:sched_stat_runtime", process_sched_runtime_event, },
+		{ "sched:sched_wakeup",	      process_sched_wakeup_event, },
+		{ "sched:sched_waking",	      process_sched_wakeup_event, },
+		{ "sched:sched_wakeup_new",   process_sched_wakeup_event, },
+		{ "sched:sched_migrate_task", process_sched_migrate_task_event, },
+	};
 	struct perf_session *session;
 	struct perf_data data = {
 		.path  = input_name,
 		.mode  = PERF_DATA_MODE_READ,
 		.force = sched->force,
 	};
-	int rc = -1, err;
+	int rc = -1;
 
 	session = perf_session__new(&data, &sched->tool);
 	if (IS_ERR(session)) {
@@ -2025,33 +2008,24 @@ static int perf_sched__read_events(struct perf_sched *sched)
 
 	symbol__init(perf_session__env(session));
 
-	if (!perf_data__is_pipe(session->data)) {
-		/* prefer sched_waking if it is captured */
-		if (evlist__find_tracepoint_by_name(session->evlist, "sched:sched_waking"))
-			latency_handlers[2].handler = process_sched_ignore;
+	/* prefer sched_waking if it is captured */
+	if (evlist__find_tracepoint_by_name(session->evlist, "sched:sched_waking"))
+		handlers[2].handler = process_sched_wakeup_ignore;
 
-		if (perf_session__set_tracepoints_handlers(session, latency_handlers))
+	if (perf_session__set_tracepoints_handlers(session, handlers))
+		goto out_delete;
+
+	if (perf_session__has_traces(session, "record -R")) {
+		int err = perf_session__process_events(session);
+		if (err) {
+			pr_err("Failed to process events, error %d", err);
 			goto out_delete;
+		}
+
+		sched->nr_events      = session->evlist->stats.nr_events[0];
+		sched->nr_lost_events = session->evlist->stats.total_lost;
+		sched->nr_lost_chunks = session->evlist->stats.nr_events[PERF_RECORD_LOST];
 	}
-
-	if (!perf_data__is_pipe(session->data) &&
-	    !perf_session__has_traces(session, "record -R"))
-		goto out_delete;
-
-	err = perf_session__process_events(session);
-	if (err) {
-		pr_err("Failed to process events, error %d", err);
-		goto out_delete;
-	}
-
-	if (perf_data__is_pipe(session->data) &&
-	    !perf_session__has_traces(session, "record -R")) {
-		goto out_delete;
-	}
-
-	sched->nr_events      = evlist__stats(session->evlist)->nr_events[0];
-	sched->nr_lost_events = evlist__stats(session->evlist)->total_lost;
-	sched->nr_lost_chunks = evlist__stats(session->evlist)->nr_events[PERF_RECORD_LOST];
 
 	rc = 0;
 out_delete:
@@ -3333,7 +3307,7 @@ static int timehist_check_attr(struct perf_sched *sched,
 	struct evsel *evsel;
 	struct evsel_runtime *er;
 
-	list_for_each_entry(evsel, &evlist__core(evlist)->entries, core.node) {
+	list_for_each_entry(evsel, &evlist->core.entries, core.node) {
 		er = evsel__get_runtime(evsel);
 		if (er == NULL) {
 			pr_err("Failed to allocate memory for evsel runtime data\n");
@@ -3505,9 +3479,9 @@ static int perf_sched__timehist(struct perf_sched *sched)
 		goto out;
 	}
 
-	sched->nr_events      = evlist__stats(evlist)->nr_events[0];
-	sched->nr_lost_events = evlist__stats(evlist)->total_lost;
-	sched->nr_lost_chunks = evlist__stats(evlist)->nr_events[PERF_RECORD_LOST];
+	sched->nr_events      = evlist->stats.nr_events[0];
+	sched->nr_lost_events = evlist->stats.total_lost;
+	sched->nr_lost_chunks = evlist->stats.nr_events[PERF_RECORD_LOST];
 
 	if (sched->summary)
 		timehist_print_summary(sched, session);
@@ -3950,7 +3924,7 @@ static int perf_sched__schedstat_record(struct perf_sched *sched,
 	session = perf_session__new(&data, &sched->tool);
 	if (IS_ERR(session)) {
 		pr_err("Perf session creation failed.\n");
-		evlist__put(evlist);
+		evlist__delete(evlist);
 		return PTR_ERR(session);
 	}
 
@@ -4008,7 +3982,7 @@ static int perf_sched__schedstat_record(struct perf_sched *sched,
 	if (err < 0)
 		goto out;
 
-	user_requested_cpus = evlist__core(evlist)->user_requested_cpus;
+	user_requested_cpus = evlist->core.user_requested_cpus;
 
 	err = perf_event__synthesize_schedstat(&(sched->tool),
 					       process_synthesized_schedstat_event,
@@ -4046,8 +4020,8 @@ out:
 	else
 		fprintf(stderr, "[ perf sched stats: Failed !! ]\n");
 
-	perf_session__delete(session);
-	evlist__put(evlist);
+	evlist__delete(evlist);
+	close(fd);
 	return err;
 }
 
@@ -4560,8 +4534,6 @@ static int perf_sched__process_schedstat(const struct perf_tool *tool __maybe_un
 			domain_second_pass = list_first_entry(&cpu_second_pass->domain_head,
 							      struct schedstat_domain, domain_list);
 			store_schedstat_cpu_diff(temp);
-			free(temp->cpu_data);
-			free(temp);
 		}
 	} else if (event->header.type == PERF_RECORD_SCHEDSTAT_DOMAIN) {
 		struct schedstat_cpu *cpu_tail;
@@ -4582,8 +4554,6 @@ static int perf_sched__process_schedstat(const struct perf_tool *tool __maybe_un
 		} else {
 			store_schedstat_domain_diff(temp);
 			domain_second_pass = list_next_entry(domain_second_pass, domain_list);
-			free(temp->domain_data);
-			free(temp);
 		}
 	}
 
@@ -4634,7 +4604,7 @@ static int perf_sched__schedstat_report(struct perf_sched *sched)
 	if (err < 0)
 		goto out;
 
-	user_requested_cpus = evlist__core(session->evlist)->user_requested_cpus;
+	user_requested_cpus = session->evlist->core.user_requested_cpus;
 
 	err = perf_session__process_events(session);
 
@@ -4800,7 +4770,7 @@ static int perf_sched__schedstat_live(struct perf_sched *sched,
 	if (err < 0)
 		goto out;
 
-	user_requested_cpus = evlist__core(evlist)->user_requested_cpus;
+	user_requested_cpus = evlist->core.user_requested_cpus;
 
 	err = perf_event__synthesize_schedstat(&(sched->tool),
 					       process_synthesized_event_live,
@@ -4849,7 +4819,7 @@ static int perf_sched__schedstat_live(struct perf_sched *sched,
 	free_cpu_domain_info(cd_map, sv, nr);
 out:
 	free_schedstat(&cpu_head);
-	evlist__put(evlist);
+	evlist__delete(evlist);
 	return err;
 }
 
@@ -5088,10 +5058,6 @@ int cmd_sched(int argc, const char **argv)
 	sched.tool.namespaces	 = perf_event__process_namespaces;
 	sched.tool.lost		 = perf_event__process_lost;
 	sched.tool.fork		 = perf_sched__process_fork_event;
-	sched.tool.attr		 = perf_event__process_attr;
-	sched.tool.tracing_data	 = perf_event__process_tracing_data;
-	sched.tool.build_id	 = perf_event__process_build_id;
-	sched.tool.feature       = perf_event__process_feature;
 
 	argc = parse_options_subcommand(argc, argv, sched_options, sched_subcommands,
 					sched_usage, PARSE_OPT_STOP_AT_NON_OPTION);
@@ -5175,20 +5141,19 @@ int cmd_sched(int argc, const char **argv)
 			if (argc)
 				argc = parse_options(argc, argv, stats_options,
 						     stats_usage, 0);
-			ret = perf_sched__schedstat_record(&sched, argc, argv);
+			return perf_sched__schedstat_record(&sched, argc, argv);
 		} else if (argv[0] && !strcmp(argv[0], "report")) {
 			if (argc)
 				argc = parse_options(argc, argv, stats_options,
 						     stats_usage, 0);
-			ret = perf_sched__schedstat_report(&sched);
+			return perf_sched__schedstat_report(&sched);
 		} else if (argv[0] && !strcmp(argv[0], "diff")) {
 			if (argc)
 				argc = parse_options(argc, argv, stats_options,
 						     stats_usage, 0);
-			ret = perf_sched__schedstat_diff(&sched, argc, argv);
-		} else {
-			ret = perf_sched__schedstat_live(&sched, argc, argv);
+			return perf_sched__schedstat_diff(&sched, argc, argv);
 		}
+		return perf_sched__schedstat_live(&sched, argc, argv);
 	} else {
 		usage_with_options(sched_usage, sched_options);
 	}

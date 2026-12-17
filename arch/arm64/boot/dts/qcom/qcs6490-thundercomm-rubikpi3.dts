@@ -78,7 +78,6 @@
 		#address-cells = <1>;
 		#size-cells = <0>;
 		orientation-gpios = <&tlmm 140 GPIO_ACTIVE_HIGH>;
-		qcom,battmgr-interfaces = "ac", "usb";
 
 		connector@0 {
 			compatible = "usb-c-connector";
@@ -1101,8 +1100,8 @@
 };
 
 &usb_1_qmpphy {
-	vdda-phy-supply = <&vreg_l1b_0p912>;
-	vdda-pll-supply = <&vreg_l6b_1p2>;
+	vdda-phy-supply = <&vreg_l6b_1p2>;
+	vdda-pll-supply = <&vreg_l1b_0p912>;
 
 	status = "okay";
 };

@@ -40,13 +40,10 @@ void pci_ats_init(struct pci_dev *dev)
  */
 bool pci_ats_supported(struct pci_dev *dev)
 {
-	if (!dev->ats_cap || dev->untrusted)
+	if (!dev->ats_cap)
 		return false;
 
-	if (dev->is_virtfn)
-		return pci_ats_supported(pci_physfn(dev));
-
-	return true;
+	return (dev->untrusted == 0);
 }
 EXPORT_SYMBOL_GPL(pci_ats_supported);
 

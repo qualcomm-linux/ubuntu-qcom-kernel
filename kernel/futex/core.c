@@ -125,7 +125,7 @@ late_initcall(fail_futex_debugfs);
 #endif /* CONFIG_FAIL_FUTEX */
 
 static struct futex_hash_bucket *
-__futex_hash(union futex_key *key, struct futex_private_hash *fph, struct futex_private_hash **fph_p);
+__futex_hash(union futex_key *key, struct futex_private_hash *fph);
 
 #ifdef CONFIG_FUTEX_PRIVATE_HASH
 static bool futex_ref_get(struct futex_private_hash *fph);
@@ -141,20 +141,49 @@ static bool futex_private_hash_get(struct futex_private_hash *fph)
 
 void futex_private_hash_put(struct futex_private_hash *fph)
 {
-	struct mm_struct *mm;
+	struct mm_struct *mm = fph->mm;
+
+	if (futex_ref_put(fph))
+		wake_up_var(mm);
+}
+
+/**
+ * futex_hash_get - Get an additional reference for the local hash.
+ * @hb:                    ptr to the private local hash.
+ *
+ * Obtain an additional reference for the already obtained hash bucket. The
+ * caller must already own an reference.
+ */
+void futex_hash_get(struct futex_hash_bucket *hb)
+{
+	struct futex_private_hash *fph = hb->priv;
 
 	if (!fph)
 		return;
+	WARN_ON_ONCE(!futex_private_hash_get(fph));
+}
 
-	mm = fph->mm;
-	if (futex_ref_put(fph))
-		wake_up_var(mm);
+void futex_hash_put(struct futex_hash_bucket *hb)
+{
+	struct futex_private_hash *fph = hb->priv;
+
+	if (!fph)
+		return;
+	futex_private_hash_put(fph);
 }
 
 static struct futex_hash_bucket *
 __futex_hash_private(union futex_key *key, struct futex_private_hash *fph)
 {
 	u32 hash;
+
+	if (!futex_key_is_private(key))
+		return NULL;
+
+	if (!fph)
+		fph = rcu_dereference(key->private.mm->futex_phash);
+	if (!fph || !fph->hash_mask)
+		return NULL;
 
 	hash = jhash2((void *)&key->private.address,
 		      sizeof(key->private.address) / 4,
@@ -176,12 +205,13 @@ static void futex_rehash_private(struct futex_private_hash *old,
 
 		spin_lock(&hb_old->lock);
 		plist_for_each_entry_safe(this, tmp, &hb_old->chain, list) {
+
 			plist_del(&this->list, &hb_old->chain);
 			futex_hb_waiters_dec(hb_old);
 
 			WARN_ON_ONCE(this->lock_ptr != &hb_old->lock);
 
-			hb_new = __futex_hash(&this->key, new, NULL);
+			hb_new = __futex_hash(&this->key, new);
 			futex_hb_waiters_inc(hb_new);
 			/*
 			 * The new pointer isn't published yet but an already
@@ -214,12 +244,10 @@ static bool __futex_pivot_hash(struct mm_struct *mm,
 		futex_rehash_private(fph, new);
 	}
 	new->state = FR_PERCPU;
-	rcu_assign_pointer(mm->futex_phash, new);
-	/*
-	 * mm->futex_batches must reference a grace period which started after
-	 * mm->futex_phash was assigned. See futex_ref_drop().
-	 */
-	mm->futex_batches = get_state_synchronize_rcu();
+	scoped_guard(rcu) {
+		mm->futex_batches = get_state_synchronize_rcu();
+		rcu_assign_pointer(mm->futex_phash, new);
+	}
 	kvfree_rcu(fph, rcu);
 	return true;
 }
@@ -237,8 +265,9 @@ static void futex_pivot_hash(struct mm_struct *mm)
 	}
 }
 
-struct futex_private_hash *futex_private_hash(struct mm_struct *mm)
+struct futex_private_hash *futex_private_hash(void)
 {
+	struct mm_struct *mm = current->mm;
 	/*
 	 * Ideally we don't loop. If there is a replacement in progress
 	 * then a new private hash is already prepared and a reference can't be
@@ -264,17 +293,18 @@ again:
 	goto again;
 }
 
-struct futex_bucket_ref futex_hash(union futex_key *key)
+struct futex_hash_bucket *futex_hash(union futex_key *key)
 {
+	struct futex_private_hash *fph;
+	struct futex_hash_bucket *hb;
+
 again:
 	scoped_guard(rcu) {
-		struct futex_private_hash *fph = NULL;
-		struct futex_hash_bucket *hb;
-
-		hb = __futex_hash(key, NULL, &fph);
+		hb = __futex_hash(key, NULL);
+		fph = hb->priv;
 
 		if (!fph || futex_private_hash_get(fph))
-			return (struct futex_bucket_ref){ .hb = hb, .fph = fph };
+			return hb;
 	}
 	futex_pivot_hash(key->private.mm);
 	goto again;
@@ -282,9 +312,15 @@ again:
 
 #else /* !CONFIG_FUTEX_PRIVATE_HASH */
 
-struct futex_bucket_ref futex_hash(union futex_key *key)
+static struct futex_hash_bucket *
+__futex_hash_private(union futex_key *key, struct futex_private_hash *fph)
 {
-	return (struct futex_bucket_ref){ .hb = __futex_hash(key, NULL, NULL), .fph = NULL };
+	return NULL;
+}
+
+struct futex_hash_bucket *futex_hash(union futex_key *key)
+{
+	return __futex_hash(key, NULL);
 }
 
 #endif /* CONFIG_FUTEX_PRIVATE_HASH */
@@ -362,8 +398,6 @@ static int futex_mpol(struct mm_struct *mm, unsigned long addr)
  * __futex_hash - Return the hash bucket
  * @key:	Pointer to the futex key for which the hash is calculated
  * @fph:	Pointer to private hash if known
- * @fph_p:	Pointer to a private hash pointer; output for the private hash
- *              used when set.
  *
  * We hash on the keys returned from get_futex_key (see below) and return the
  * corresponding hash bucket.
@@ -372,22 +406,18 @@ static int futex_mpol(struct mm_struct *mm, unsigned long addr)
  * global hash is returned.
  */
 static struct futex_hash_bucket *
-__futex_hash(union futex_key *key, struct futex_private_hash *fph, struct futex_private_hash **fph_p)
+__futex_hash(union futex_key *key, struct futex_private_hash *fph)
 {
 	int node = key->both.node;
 	u32 hash;
 
-#ifdef CONFIG_FUTEX_PRIVATE_HASH
-	if (node == FUTEX_NO_NODE && futex_key_is_private(key)) {
-		if (!fph)
-			fph = rcu_dereference(key->private.mm->futex_phash);
-		if (fph && fph->hash_mask) {
-			if (fph_p)
-				*fph_p = fph;
-			return __futex_hash_private(key, fph);
-		}
+	if (node == FUTEX_NO_NODE) {
+		struct futex_hash_bucket *hb;
+
+		hb = __futex_hash_private(key, fph);
+		if (hb)
+			return hb;
 	}
-#endif
 
 	hash = jhash2((u32 *)key,
 		      offsetof(typeof(*key), both.offset) / sizeof(u32),
@@ -443,35 +473,12 @@ futex_setup_timer(ktime_t *time, struct hrtimer_sleeper *timeout,
 }
 
 /*
- * Generate a machine wide unique identifier for this object (inode or mm).
+ * Generate a machine wide unique identifier for this inode.
  *
  * This relies on u64 not wrapping in the life-time of the machine; which with
  * 1ns resolution means almost 585 years.
- */
-static u64 get_object_id(atomic64_t *object_seq)
-{
-	static atomic64_t last_assigned_seq;
-	u64 old;
-
-	/* Does the object already have a sequence number? */
-	old = atomic64_read(object_seq);
-	if (likely(old))
-		return old;
-
-	for (;;) {
-		u64 new = atomic64_inc_return(&last_assigned_seq);
-		if (WARN_ON_ONCE(!new))
-			continue;
-
-		old = 0;
-		if (!atomic64_try_cmpxchg_relaxed(object_seq, &old, new))
-			return old;
-		return new;
-	}
-}
-
-/*
- * This relies on the fact that a well formed program will not unmap
+ *
+ * This further relies on the fact that a well formed program will not unmap
  * the file while it has a (shared) futex waiting on it. This mapping will have
  * a file reference which pins the mount and inode.
  *
@@ -485,7 +492,24 @@ static u64 get_object_id(atomic64_t *object_seq)
  */
 static u64 get_inode_sequence_number(struct inode *inode)
 {
-	return get_object_id(&inode->i_sequence);
+	static atomic64_t i_seq;
+	u64 old;
+
+	/* Does the inode already have a sequence number? */
+	old = atomic64_read(&inode->i_sequence);
+	if (likely(old))
+		return old;
+
+	for (;;) {
+		u64 new = atomic64_inc_return(&i_seq);
+		if (WARN_ON_ONCE(!new))
+			continue;
+
+		old = 0;
+		if (!atomic64_try_cmpxchg_relaxed(&inode->i_sequence, &old, new))
+			return old;
+		return new;
+	}
 }
 
 /**
@@ -693,8 +717,8 @@ again:
 			goto out;
 		}
 
-		key->both.offset |= FUT_OFF_MMSHARED;
-		key->private.mm_seq = get_object_id(&mm->futex_unique_id);
+		key->both.offset |= FUT_OFF_MMSHARED; /* ref taken on mm */
+		key->private.mm = mm;
 		key->private.address = address;
 
 	} else {
@@ -1338,7 +1362,7 @@ static void exit_pi_state_list(struct task_struct *curr)
 	 * on the mutex.
 	 */
 	WARN_ON(curr != current);
-	guard(private_hash)(current->mm);
+	guard(private_hash)();
 	/*
 	 * We are a ZOMBIE and nobody can enqueue itself on
 	 * pi_state_list anymore, but we have to be careful
@@ -1350,8 +1374,7 @@ static void exit_pi_state_list(struct task_struct *curr)
 		pi_state = list_entry(next, struct futex_pi_state, list);
 		key = pi_state->key;
 		if (1) {
-			CLASS(hbr, hbr)(&key);
-			auto hb = hbr.hb;
+			CLASS(hb, hb)(&key);
 
 			/*
 			 * We can race against put_pi_state() removing itself from the
@@ -1533,8 +1556,12 @@ void futex_exec_done(struct task_struct *tsk)
 	tsk->futex_state = FUTEX_STATE_OK;
 }
 
-static void futex_hash_bucket_init(struct futex_hash_bucket *fhb)
+static void futex_hash_bucket_init(struct futex_hash_bucket *fhb,
+				   struct futex_private_hash *fph)
 {
+#ifdef CONFIG_FUTEX_PRIVATE_HASH
+	fhb->priv = fph;
+#endif
 	atomic_set(&fhb->waiters, 0);
 	plist_head_init(&fhb->chain);
 	spin_lock_init(&fhb->lock);
@@ -1732,6 +1759,18 @@ static bool futex_ref_is_dead(struct futex_private_hash *fph)
 	return atomic_long_read(&mm->futex_atomic) == 0;
 }
 
+int futex_mm_init(struct mm_struct *mm)
+{
+	mutex_init(&mm->futex_hash_lock);
+	RCU_INIT_POINTER(mm->futex_phash, NULL);
+	mm->futex_phash_new = NULL;
+	/* futex-ref */
+	mm->futex_ref = NULL;
+	atomic_long_set(&mm->futex_atomic, 0);
+	mm->futex_batches = get_state_synchronize_rcu();
+	return 0;
+}
+
 void futex_hash_free(struct mm_struct *mm)
 {
 	struct futex_private_hash *fph;
@@ -1827,7 +1866,7 @@ static int futex_hash_allocate(unsigned int hash_slots, unsigned int flags)
 	fph->mm = mm;
 
 	for (i = 0; i < hash_slots; i++)
-		futex_hash_bucket_init(&fph->queues[i]);
+		futex_hash_bucket_init(&fph->queues[i], fph);
 
 	if (custom) {
 		struct wait_bit_queue_entry __wbq_entry;
@@ -1978,21 +2017,6 @@ static int futex_hash_get_slots(void)
 
 #endif
 
-int futex_mm_init(struct mm_struct *mm)
-{
-	atomic64_set(&mm->futex_unique_id, 0);
-#ifdef CONFIG_FUTEX_PRIVATE_HASH
-	mutex_init(&mm->futex_hash_lock);
-	RCU_INIT_POINTER(mm->futex_phash, NULL);
-	mm->futex_phash_new = NULL;
-	/* futex-ref */
-	mm->futex_ref = NULL;
-	atomic_long_set(&mm->futex_atomic, 0);
-	mm->futex_batches = get_state_synchronize_rcu();
-#endif
-	return 0;
-}
-
 int futex_hash_prctl(unsigned long arg2, unsigned long arg3, unsigned long arg4)
 {
 	unsigned int flags = FH_CUSTOM;
@@ -2045,7 +2069,7 @@ static int __init futex_init(void)
 		BUG_ON(!table);
 
 		for (i = 0; i < hashsize; i++)
-			futex_hash_bucket_init(&table[i]);
+			futex_hash_bucket_init(&table[i], NULL);
 
 		futex_queues[n] = table;
 	}

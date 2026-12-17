@@ -262,7 +262,6 @@ void ext4_evict_inode(struct inode *inode)
 	if (ext4_inode_is_fast_symlink(inode))
 		memset(EXT4_I(inode)->i_data, 0, sizeof(EXT4_I(inode)->i_data));
 	inode->i_size = 0;
-	ext4_set_inode_state(inode, EXT4_STATE_NO_EXPAND);
 	err = ext4_mark_inode_dirty(handle, inode);
 	if (err) {
 		ext4_warning(inode->i_sb,
@@ -1299,8 +1298,6 @@ static int ext4_write_begin(const struct kiocb *iocb,
 	if (unlikely(ret))
 		return ret;
 
-	*fsdata = (void *)((unsigned long)*fsdata & ~EXT4_WRITE_DATA_INLINE);
-
 	trace_ext4_write_begin(inode, pos, len);
 	/*
 	 * Reserve one block more for addition to orphan list in case
@@ -1315,10 +1312,8 @@ static int ext4_write_begin(const struct kiocb *iocb,
 						    foliop);
 		if (ret < 0)
 			return ret;
-		if (ret == 1) {
-			*fsdata = (void *)((unsigned long)*fsdata | EXT4_WRITE_DATA_INLINE);
+		if (ret == 1)
 			return 0;
-		}
 	}
 
 	/*
@@ -1454,7 +1449,8 @@ static int ext4_write_end(const struct kiocb *iocb,
 
 	trace_ext4_write_end(inode, pos, len, copied);
 
-	if ((unsigned long)fsdata & EXT4_WRITE_DATA_INLINE)
+	if (ext4_has_inline_data(inode) &&
+	    ext4_test_inode_state(inode, EXT4_STATE_MAY_INLINE_DATA))
 		return ext4_write_inline_data_end(inode, pos, len, copied,
 						  folio);
 
@@ -1564,7 +1560,8 @@ static int ext4_journalled_write_end(const struct kiocb *iocb,
 
 	BUG_ON(!ext4_handle_valid(handle));
 
-	if ((unsigned long)fsdata & EXT4_WRITE_DATA_INLINE)
+	if (ext4_has_inline_data(inode) &&
+	    ext4_test_inode_state(inode, EXT4_STATE_MAY_INLINE_DATA))
 		return ext4_write_inline_data_end(inode, pos, len, copied,
 						  folio);
 
@@ -2855,10 +2852,10 @@ static int ext4_do_writepages(struct mpage_da_data *mpd)
 	if (ext4_should_dioread_nolock(inode)) {
 		int bpf = ext4_journal_blocks_per_folio(inode);
 		/*
-		 * We may need to convert up to one extent per block in the
-		 * folio.
+		 * We may need to convert up to one extent per block in
+		 * the folio and we may dirty the inode.
 		 */
-		rsv_blocks = ext4_meta_trans_blocks(inode, bpf, bpf, 0);
+		rsv_blocks = 1 + ext4_ext_index_trans_blocks(inode, bpf);
 	}
 
 	if (wbc->range_start == 0 && wbc->range_end == LLONG_MAX)
@@ -3158,10 +3155,8 @@ static int ext4_da_write_begin(const struct kiocb *iocb,
 						     foliop, fsdata, true);
 		if (ret < 0)
 			return ret;
-		if (ret == 1) {
-			*fsdata = (void *)((unsigned long)*fsdata | EXT4_WRITE_DATA_INLINE);
+		if (ret == 1)
 			return 0;
-		}
 	}
 
 retry:
@@ -3294,15 +3289,17 @@ static int ext4_da_write_end(const struct kiocb *iocb,
 			     struct folio *folio, void *fsdata)
 {
 	struct inode *inode = mapping->host;
-	unsigned long write_mode = (unsigned long)fsdata;
+	int write_mode = (int)(unsigned long)fsdata;
 
-	if (write_mode & FALL_BACK_TO_NONDELALLOC)
+	if (write_mode == FALL_BACK_TO_NONDELALLOC)
 		return ext4_write_end(iocb, mapping, pos,
 				      len, copied, folio, fsdata);
 
 	trace_ext4_da_write_end(inode, pos, len, copied);
 
-	if (write_mode & EXT4_WRITE_DATA_INLINE)
+	if (write_mode != CONVERT_INLINE_DATA &&
+	    ext4_test_inode_state(inode, EXT4_STATE_MAY_INLINE_DATA) &&
+	    ext4_has_inline_data(inode))
 		return ext4_write_inline_data_end(inode, pos, len, copied,
 						  folio);
 
@@ -3695,8 +3692,8 @@ static int ext4_iomap_alloc(struct inode *inode, struct ext4_map_blocks *map,
 			return ret;
 		if (map->m_len < orig_mlen) {
 			map->m_len = orig_mlen;
-			dio_credits = ext4_meta_trans_blocks(inode, map->m_len,
-							     map->m_len, 0);
+			dio_credits = ext4_meta_trans_blocks(inode, orig_mlen,
+							     map->m_len);
 		} else {
 			dio_credits = ext4_chunk_trans_blocks(inode,
 							      map->m_len);
@@ -4040,7 +4037,7 @@ static int __ext4_block_zero_page_range(handle_t *handle,
 	int err = 0;
 
 	folio = __filemap_get_folio(mapping, from >> PAGE_SHIFT,
-				    FGP_WRITEBEGIN | FGP_ACCESSED,
+				    FGP_LOCK | FGP_ACCESSED | FGP_CREAT,
 				    mapping_gfp_constraint(mapping, ~__GFP_FS));
 	if (IS_ERR(folio))
 		return PTR_ERR(folio);
@@ -4067,9 +4064,7 @@ static int __ext4_block_zero_page_range(handle_t *handle,
 	}
 	if (!buffer_mapped(bh)) {
 		BUFFER_TRACE(bh, "unmapped");
-		err = ext4_get_block(inode, iblock, bh, 0);
-		if (err < 0)
-			goto unlock;
+		ext4_get_block(inode, iblock, bh, 0);
 		/* unmapped? It's a hole - nothing to do */
 		if (!buffer_mapped(bh)) {
 			BUFFER_TRACE(bh, "still unmapped");
@@ -5143,25 +5138,10 @@ void ext4_set_inode_mapping_order(struct inode *inode)
 	if (!min_order && !S_ISREG(inode->i_mode))
 		return;
 
-	if (ext4_test_inode_flag(inode, EXT4_INODE_JOURNAL_DATA) ||
-	    ext4_test_inode_flag(inode, EXT4_INODE_ENCRYPT))
+	if (ext4_test_inode_flag(inode, EXT4_INODE_JOURNAL_DATA))
 		max_order = min_order;
 
 	mapping_set_folio_order_range(inode->i_mapping, min_order, max_order);
-}
-
-static int ext4_iget_match(struct inode *inode, unsigned long ino, void *data)
-{
-	if (inode->i_ino != ino)
-		return 0;
-	spin_lock(&inode->i_lock);
-	if (inode_state_read(inode) & (I_FREEING | I_WILL_FREE | I_CREATING)) {
-		spin_unlock(&inode->i_lock);
-		return -1;
-	}
-	__iget(inode);
-	spin_unlock(&inode->i_lock);
-	return 1;
 }
 
 struct inode *__ext4_iget(struct super_block *sb, unsigned long ino,
@@ -5192,24 +5172,9 @@ struct inode *__ext4_iget(struct super_block *sb, unsigned long ino,
 		return ERR_PTR(-EFSCORRUPTED);
 	}
 
-	if (flags & EXT4_IGET_NOWAIT) {
-		inode = find_inode_nowait(sb, ino, ext4_iget_match, NULL);
-		if (!inode)
-			return ERR_PTR(-ENOENT);
-
-		if (inode_state_read_once(inode) & I_NEW)
-			wait_on_new_inode(inode);
-
-		if (unlikely(inode_unhashed(inode))) {
-			iput(inode);
-			return ERR_PTR(-ENOENT);
-		}
-	} else {
-		inode = iget_locked(sb, ino);
-		if (!inode)
-			return ERR_PTR(-ENOMEM);
-	}
-
+	inode = iget_locked(sb, ino);
+	if (!inode)
+		return ERR_PTR(-ENOMEM);
 	if (!(inode_state_read_once(inode) & I_NEW)) {
 		ret = check_igot_inode(inode, flags, function, line);
 		if (ret) {
@@ -5518,12 +5483,6 @@ struct inode *__ext4_iget(struct super_block *sb, unsigned long ino,
 	if (IS_CASEFOLDED(inode) && !ext4_has_feature_casefold(inode->i_sb)) {
 		ext4_error_inode(inode, function, line, 0,
 				 "casefold flag without casefold feature");
-		ret = -EFSCORRUPTED;
-		goto bad_inode;
-	}
-	if (IS_ENCRYPTED(inode) && sb->s_blocksize > PAGE_SIZE) {
-		ext4_error_inode(inode, function, line, 0,
-				 "encrypted inode with block size larger than page size");
 		ret = -EFSCORRUPTED;
 		goto bad_inode;
 	}
@@ -6161,12 +6120,15 @@ int ext4_getattr(struct mnt_idmap *idmap, const struct path *path,
 		stat->attributes |= STATX_ATTR_IMMUTABLE;
 	if (flags & EXT4_NODUMP_FL)
 		stat->attributes |= STATX_ATTR_NODUMP;
+	if (flags & EXT4_VERITY_FL)
+		stat->attributes |= STATX_ATTR_VERITY;
 
 	stat->attributes_mask |= (STATX_ATTR_APPEND |
 				  STATX_ATTR_COMPRESSED |
 				  STATX_ATTR_ENCRYPTED |
 				  STATX_ATTR_IMMUTABLE |
-				  STATX_ATTR_NODUMP);
+				  STATX_ATTR_NODUMP |
+				  STATX_ATTR_VERITY);
 
 	generic_fillattr(idmap, request_mask, inode, stat);
 	return 0;
@@ -6215,17 +6177,17 @@ static int ext4_index_trans_blocks(struct inode *inode, int lblocks,
 }
 
 /*
- * Calculate number of credits needed in a transaction to:
- *   * Allocate data blocks from @alloc_extents different groups - note that
- *     with flexbg a single physical extent can span multiple groups but
- *     single mballoc request only returns extent within one group.
- *   * Allocate metatadata (extent tree blocks, indirect blocks) to store
- *     pointers to @pextents data extents having @lblocks in total.
- *   * Modify extent tree / indirect block tree, inode, superblock, quota
- *     tracking, xattr blocks
+ * Account for index blocks, block groups bitmaps and block group
+ * descriptor blocks if modify datablocks and index blocks
+ * worse case, the indexs blocks spread over different block groups
+ *
+ * If datablocks are discontiguous, they are possible to spread over
+ * different block groups too. If they are contiguous, with flexbg,
+ * they could still across block group boundary.
+ *
+ * Also account for superblock, inode, quota and xattr blocks
  */
-int ext4_meta_trans_blocks(struct inode *inode, int lblocks, int pextents,
-			   int alloc_extents)
+int ext4_meta_trans_blocks(struct inode *inode, int lblocks, int pextents)
 {
 	ext4_group_t groups, ngroups = ext4_get_groups_count(inode->i_sb);
 	int gdpblocks;
@@ -6242,7 +6204,7 @@ int ext4_meta_trans_blocks(struct inode *inode, int lblocks, int pextents,
 	 * Now let's see how many group bitmaps and group descriptors need
 	 * to account
 	 */
-	groups = idxblocks + alloc_extents;
+	groups = idxblocks + pextents;
 	gdpblocks = groups;
 	if (groups > ngroups)
 		groups = ngroups;
@@ -6268,7 +6230,7 @@ int ext4_chunk_trans_extent(struct inode *inode, int nrblocks)
 {
 	int ret;
 
-	ret = ext4_meta_trans_blocks(inode, nrblocks, 1, 1);
+	ret = ext4_meta_trans_blocks(inode, nrblocks, 1);
 	/* Account for data blocks for journalled mode */
 	if (ext4_should_journal_data(inode))
 		ret += nrblocks;
@@ -6286,7 +6248,7 @@ int ext4_chunk_trans_extent(struct inode *inode, int nrblocks)
  */
 int ext4_chunk_trans_blocks(struct inode *inode, int nrblocks)
 {
-	return ext4_meta_trans_blocks(inode, nrblocks, 1, 1);
+	return ext4_meta_trans_blocks(inode, nrblocks, 1);
 }
 
 /*
@@ -6417,22 +6379,6 @@ static int ext4_try_to_expand_extra_isize(struct inode *inode,
 
 	if (ext4_test_inode_state(inode, EXT4_STATE_NO_EXPAND))
 		return -EOVERFLOW;
-
-	/*
-	 * Skip expansion during mount (!SB_ACTIVE).  Expanding extra isize
-	 * may move xattrs to external blocks and release ea_inodes via iput.
-	 * When !SB_ACTIVE, iput triggers write_inode_now() which acquires
-	 * s_writepages_rwsem, causing a deadlock with the caller's active
-	 * jbd2 handle (lock order: s_writepages_rwsem -> jbd2_handle).
-	 *
-	 * Skip it while unmounting as well.  shrink_dcache_for_umount()
-	 * clears s_root before generic_shutdown_super() clears SB_ACTIVE, and
-	 * the last iput() of a lazytime inode in that window redirties it and
-	 * lands here.  Moving xattrs out to a block then needs a new EA inode,
-	 * which ext4_xattr_inode_create() refuses without s_root.
-	 */
-	if (unlikely(!(inode->i_sb->s_flags & SB_ACTIVE) || !inode->i_sb->s_root))
-		return -EBUSY;
 
 	/*
 	 * In nojournal mode, we can immediately attempt to expand

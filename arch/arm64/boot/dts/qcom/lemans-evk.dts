@@ -859,6 +859,7 @@
 
 &pcie0 {
 	perst-gpios = <&tlmm 2 GPIO_ACTIVE_LOW>;
+	wake-gpios = <&tlmm 0 GPIO_ACTIVE_HIGH>;
 
 	pinctrl-0 = <&pcie0_default_state>;
 	pinctrl-names = "default";
@@ -877,6 +878,7 @@
 
 &pcie1 {
 	perst-gpios = <&tlmm 4 GPIO_ACTIVE_LOW>;
+	wake-gpios = <&tlmm 5 GPIO_ACTIVE_HIGH>;
 
 	pinctrl-0 = <&pcie1_default_state>;
 	pinctrl-names = "default";
@@ -894,17 +896,11 @@
 };
 
 &pcieport0 {
-	wake-gpios = <&tlmm 0 GPIO_ACTIVE_HIGH>;
-
 	port {
 		pcieport0_ep: endpoint {
 			remote-endpoint = <&m2_e_pcie_ep>;
 		};
 	};
-};
-
-&pcieport1 {
-	wake-gpios = <&tlmm 5 GPIO_ACTIVE_LOW>;
 };
 
 &pmm8654au_0_pon_resin {
@@ -1178,8 +1174,8 @@
 };
 
 &usb_0_qmpphy {
-	vdda-phy-supply = <&vreg_l7a>;
-	vdda-pll-supply = <&vreg_l1c>;
+	vdda-phy-supply = <&vreg_l1c>;
+	vdda-pll-supply = <&vreg_l7a>;
 
 	status = "okay";
 };

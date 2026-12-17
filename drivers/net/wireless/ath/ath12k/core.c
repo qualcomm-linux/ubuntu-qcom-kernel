@@ -641,6 +641,31 @@ u32 ath12k_core_get_max_peers_per_radio(struct ath12k_base *ab)
 }
 EXPORT_SYMBOL(ath12k_core_get_max_peers_per_radio);
 
+struct reserved_mem *ath12k_core_get_reserved_mem(struct ath12k_base *ab,
+						  int index)
+{
+	struct device *dev = ab->dev;
+	struct reserved_mem *rmem;
+	struct device_node *node;
+
+	node = of_parse_phandle(dev->of_node, "memory-region", index);
+	if (!node) {
+		ath12k_dbg(ab, ATH12K_DBG_BOOT,
+			   "failed to parse memory-region for index %d\n", index);
+		return NULL;
+	}
+
+	rmem = of_reserved_mem_lookup(node);
+	of_node_put(node);
+	if (!rmem) {
+		ath12k_dbg(ab, ATH12K_DBG_BOOT,
+			   "unable to get memory-region for index %d\n", index);
+		return NULL;
+	}
+
+	return rmem;
+}
+
 static inline
 void ath12k_core_to_group_ref_get(struct ath12k_base *ab)
 {
@@ -814,6 +839,8 @@ static int ath12k_core_soc_create(struct ath12k_base *ab)
 		goto err_qmi_deinit;
 	}
 
+	ath12k_debugfs_pdev_create(ab);
+
 	return 0;
 
 err_qmi_deinit:
@@ -950,8 +977,6 @@ static int ath12k_core_start(struct ath12k_base *ab)
 		ath12k_warn(ab, "failed to init peer addr rhash table %d\n", ret);
 		goto err_reo_cleanup;
 	}
-
-	ath12k_debugfs_pdev_create(ab);
 
 	return 0;
 
@@ -1431,19 +1456,6 @@ void ath12k_core_halt(struct ath12k *ar)
 	idr_init(&ar->txmgmt_idr);
 }
 
-static void ath12k_core_abort_mlo_link_set_active(struct ath12k_base *ab)
-{
-	struct ath12k_mlo_link_set_active_req *req;
-
-	rcu_read_lock();
-	req = rcu_dereference(ab->mlo_link_set_active_req);
-	if (req) {
-		req->status = -ESHUTDOWN;
-		complete(&req->done);
-	}
-	rcu_read_unlock();
-}
-
 static void ath12k_core_pre_reconfigure_recovery(struct ath12k_base *ab)
 {
 	struct ath12k_hw_group *ag = ab->ag;
@@ -1457,8 +1469,6 @@ static void ath12k_core_pre_reconfigure_recovery(struct ath12k_base *ab)
 
 	if (ab->is_reset)
 		set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
-
-	ath12k_core_abort_mlo_link_set_active(ab);
 
 	for (i = 0; i < ag->num_hw; i++) {
 		ah = ath12k_ag_to_ah(ag, i);
@@ -1490,7 +1500,7 @@ static void ath12k_core_pre_reconfigure_recovery(struct ath12k_base *ab)
 			complete_all(&ar->scan.completed);
 			complete(&ar->scan.on_channel);
 			complete(&ar->peer_assoc_done);
-			ath12k_peer_delete_wait_flush(ar);
+			complete(&ar->peer_delete_done);
 			complete(&ar->install_key_done);
 			complete(&ar->vdev_setup_done);
 			complete(&ar->vdev_delete_done);

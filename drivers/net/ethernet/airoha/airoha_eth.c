@@ -549,10 +549,9 @@ static int airoha_qdma_fill_rx_queue(struct airoha_queue *q)
 		q->queued++;
 		nframes++;
 
-		offset += AIROHA_RX_HEADROOM;
 		e->buf = page_address(page) + offset;
 		e->dma_addr = page_pool_get_dma_addr(page) + offset;
-		e->dma_len = SKB_WITH_OVERHEAD(AIROHA_RX_LEN(q->buf_size));
+		e->dma_len = SKB_WITH_OVERHEAD(q->buf_size);
 
 		val = FIELD_PREP(QDMA_DESC_LEN_MASK, e->dma_len);
 		WRITE_ONCE(desc->ctrl, cpu_to_le32(val));
@@ -617,12 +616,13 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 		q->tail = (q->tail + 1) % q->ndesc;
 		q->queued--;
 
-		dma_sync_single_for_cpu(eth->dev, e->dma_addr, e->dma_len,
-					dir);
+		dma_sync_single_for_cpu(eth->dev, e->dma_addr,
+					SKB_WITH_OVERHEAD(q->buf_size), dir);
 
 		page = virt_to_head_page(e->buf);
 		len = FIELD_GET(QDMA_DESC_LEN_MASK, desc_ctrl);
-		data_len = q->skb ? AIROHA_RX_LEN(q->buf_size) : e->dma_len;
+		data_len = q->skb ? q->buf_size
+				  : SKB_WITH_OVERHEAD(q->buf_size);
 		if (!len || data_len < len)
 			goto free_frag;
 
@@ -632,12 +632,10 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
 
 		port = eth->ports[p];
 		if (!q->skb) { /* first buffer */
-			q->skb = napi_build_skb(e->buf - AIROHA_RX_HEADROOM,
-						q->buf_size);
+			q->skb = napi_build_skb(e->buf, q->buf_size);
 			if (!q->skb)
 				goto free_frag;
 
-			skb_reserve(q->skb, AIROHA_RX_HEADROOM);
 			__skb_put(q->skb, len);
 			skb_mark_for_recycle(q->skb);
 			q->skb->dev = port->dev;
@@ -2497,34 +2495,14 @@ static int airoha_qdma_set_trtcm_param(struct airoha_qdma *qdma, int channel,
 		     FIELD_PREP(TRTCM_METER_GROUP_MASK, group) |
 		     FIELD_PREP(TRTCM_PARAM_INDEX_MASK, idx) |
 		     FIELD_PREP(TRTCM_PARAM_RATE_TYPE_MASK, mode);
-	int i;
 
-	/*
-	 * HW might be in the middle of bucket handling and might
-	 * require an additional try to actually apply the new TRTCM
-	 * config.
-	 */
-	for (i = 0; i < TRTCM_CONFIG_RETRY_MAX; i++) {
-		u32 data = 0;
+	airoha_qdma_wr(qdma, REG_TRTCM_DATA_LOW(addr), val);
+	airoha_qdma_wr(qdma, REG_TRTCM_CFG_PARAM(addr), config);
 
-		airoha_qdma_wr(qdma, REG_TRTCM_DATA_LOW(addr), val);
-		airoha_qdma_wr(qdma, REG_TRTCM_CFG_PARAM(addr), config);
-
-		if (read_poll_timeout(airoha_qdma_rr, data,
-				      data & TRTCM_PARAM_RW_DONE_MASK,
-				      USEC_PER_MSEC, 10 * USEC_PER_MSEC,
-				      true, qdma, REG_TRTCM_CFG_PARAM(addr)))
-			continue;
-
-		if (airoha_qdma_get_trtcm_param(qdma, channel, addr, param,
-						mode, &data, NULL))
-			continue;
-
-		if (data == val)
-			return 0;
-	}
-
-	return -EBUSY;
+	return read_poll_timeout(airoha_qdma_rr, val,
+				 val & TRTCM_PARAM_RW_DONE_MASK,
+				 USEC_PER_MSEC, 10 * USEC_PER_MSEC, true,
+				 qdma, REG_TRTCM_CFG_PARAM(addr));
 }
 
 static int airoha_qdma_set_trtcm_config(struct airoha_qdma *qdma, int channel,

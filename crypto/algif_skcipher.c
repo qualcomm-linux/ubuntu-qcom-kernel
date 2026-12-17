@@ -116,16 +116,12 @@ static int _skcipher_recvmsg(struct socket *sock, struct msghdr *msg,
 	 * full block size buffers.
 	 */
 	if (ctx->more || len < ctx->used) {
-		size_t excess = len % bs;
-
-		len -= excess;
-		iov_iter_revert(&msg->msg_iter, excess);
-
-		if (!len) {
+		if (len < bs) {
 			err = -EINVAL;
 			goto free;
 		}
 
+		len -= len % bs;
 		cflags |= CRYPTO_SKCIPHER_REQ_NOTFINAL;
 	}
 

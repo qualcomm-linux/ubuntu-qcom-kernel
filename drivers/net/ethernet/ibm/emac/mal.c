@@ -710,13 +710,13 @@ static void mal_remove(struct platform_device *ofdev)
 	MAL_DBG(mal, "remove" NL);
 
 	/* Synchronize with scheduled polling */
-	if (!list_empty(&mal->list)) {
-		napi_disable(&mal->napi);
+	napi_disable(&mal->napi);
+
+	if (!list_empty(&mal->list))
 		/* This is *very* bad */
 		WARN(1, KERN_EMERG
 		       "mal%d: commac list is not empty on remove!\n",
 		       mal->index);
-	}
 
 	mal_reset(mal);
 

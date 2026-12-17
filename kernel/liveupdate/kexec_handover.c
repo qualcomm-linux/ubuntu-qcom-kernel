@@ -11,7 +11,6 @@
 
 #include <linux/cleanup.h>
 #include <linux/cma.h>
-#include <linux/crash_dump.h>
 #include <linux/kmemleak.h>
 #include <linux/count_zeros.h>
 #include <linux/kexec.h>
@@ -465,7 +464,7 @@ static void __init deserialize_bitmap(unsigned int order,
 	unsigned long bit;
 
 	for_each_set_bit(bit, bitmap->preserve, PRESERVE_BITS) {
-		u64 sz = 1UL << (order + PAGE_SHIFT);
+		int sz = 1 << (order + PAGE_SHIFT);
 		phys_addr_t phys =
 			elm->phys_start + (bit << (order + PAGE_SHIFT));
 		struct page *page = phys_to_page(phys);
@@ -1463,12 +1462,6 @@ static void __init kho_release_scratch(void)
 
 void __init kho_memory_init(void)
 {
-	if (is_kdump_kernel()) {
-		kho_enable = false;
-		pr_info("disabled in the kdump kernel\n");
-		return;
-	}
-
 	if (kho_in.mem_map_phys) {
 		kho_scratch = phys_to_virt(kho_in.scratch_phys);
 		kho_release_scratch();

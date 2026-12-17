@@ -8,7 +8,6 @@
 
 #include <linux/debugfs.h>
 #include <linux/kfifo.h>
-#include <linux/module.h>
 #include <linux/wait.h>
 #include <linux/sched/signal.h>
 #include <linux/string_helpers.h>
@@ -236,20 +235,15 @@ static int strace_open(struct inode *inode, struct file *file)
 	if (!try_module_get(adev->dev->driver->owner))
 		return -ENODEV;
 
-	if (kfifo_initialized(&adev->trace_fifo)) {
-		ret = -EBUSY;
-		goto err;
-	}
+	if (kfifo_initialized(&adev->trace_fifo))
+		return -EBUSY;
 
 	ret = kfifo_alloc(&adev->trace_fifo, PAGE_SIZE, GFP_KERNEL);
 	if (ret < 0)
-		goto err;
+		return ret;
 
 	file->private_data = adev;
 	return 0;
-err:
-	module_put(adev->dev->driver->owner);
-	return ret;
 }
 
 static int strace_release(struct inode *inode, struct file *file)

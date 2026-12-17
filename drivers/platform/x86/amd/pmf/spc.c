@@ -249,11 +249,13 @@ static int amd_pmf_get_battery_prop(enum power_supply_property prop)
 			continue;
 
 		ret = power_supply_get_property(psy, prop, &value);
-		power_supply_put(psy);
-		return ret ? ret : value.intval;
+		if (ret) {
+			power_supply_put(psy);
+			return ret;
+		}
 	}
 
-	return -ENODEV;
+	return value.intval;
 }
 
 static int amd_pmf_get_battery_info(struct amd_pmf_dev *dev, struct ta_pmf_enact_table *in)

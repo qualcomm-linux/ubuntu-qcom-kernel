@@ -82,30 +82,14 @@ EXPORT_SYMBOL(of_node_name_prefix);
 
 static bool __of_node_is_type(const struct device_node *np, const char *type)
 {
-	const char *match;
-	int len;
+	const char *match = __of_get_property(np, "device_type", NULL);
 
-	if (!np || !type)
-		return false;
-
-	match = __of_get_property(np, "device_type", &len);
-	if (!match || len <= 0 || strnlen(match, len) >= len)
-		return false;
-
-	return !strcmp(match, type);
-}
-
-static bool of_coreboot_present(void)
-{
-	struct device_node *np __free(device_node) =
-		of_find_compatible_node(NULL, NULL, "coreboot");
-
-	return np;
+	return np && match && type && !strcmp(match, type);
 }
 
 #define EXCLUDED_DEFAULT_CELLS_PLATFORMS ( \
 	IS_ENABLED(CONFIG_SPARC) || \
-	of_coreboot_present() \
+	of_find_compatible_node(NULL, NULL, "coreboot") \
 )
 
 int of_bus_n_addr_cells(struct device_node *np)
@@ -507,22 +491,22 @@ static bool __of_device_is_status(const struct device_node *device,
 		return false;
 
 	status = __of_get_property(device, "status", &statlen);
-	if (!status || statlen <= 0)
-		return false;
-	if (strnlen(status, statlen) >= statlen)
+	if (status == NULL)
 		return false;
 
-	while (*strings) {
-		unsigned int len = strlen(*strings);
+	if (statlen > 0) {
+		while (*strings) {
+			unsigned int len = strlen(*strings);
 
-		if ((*strings)[len - 1] == '-') {
-			if (!strncmp(status, *strings, len))
-				return true;
-		} else {
-			if (!strcmp(status, *strings))
-				return true;
+			if ((*strings)[len - 1] == '-') {
+				if (!strncmp(status, *strings, len))
+					return true;
+			} else {
+				if (!strcmp(status, *strings))
+					return true;
+			}
+			strings++;
 		}
-		strings++;
 	}
 
 	return false;
@@ -1233,11 +1217,10 @@ EXPORT_SYMBOL(of_find_matching_node_and_match);
 int of_alias_from_compatible(const struct device_node *node, char *alias, int len)
 {
 	const char *compatible, *p;
-	int ret;
+	int cplen;
 
-	ret = of_property_read_string_index(node, "compatible", 0,
-					    &compatible);
-	if (ret)
+	compatible = of_get_property(node, "compatible", &cplen);
+	if (!compatible || strlen(compatible) > cplen)
 		return -ENODEV;
 	p = strchr(compatible, ',');
 	strscpy(alias, p ? p + 1 : compatible, len);

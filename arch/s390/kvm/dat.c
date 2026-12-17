@@ -617,20 +617,17 @@ int dat_get_storage_key(union asce asce, gfn_t gfn, union skey *skey)
 	union pte *ptep;
 	int rc;
 
-again:
 	skey->skey = 0;
 	rc = dat_entry_walk(NULL, gfn, asce, DAT_WALK_ANY, TABLE_TYPE_PAGE_TABLE, &crstep, &ptep);
 	if (rc)
 		return rc;
 
 	if (!ptep) {
-		union crste crste = READ_ONCE(*crstep);
+		union crste crste;
 
-		if (!crste_leaf(crste) && !crste.h.i)
-			goto again;
-		if (!crste.s.fc1.pr)
+		crste = READ_ONCE(*crstep);
+		if (!crste.h.fc || !crste.s.fc1.pr)
 			return 0;
-
 		skey->skey = page_get_storage_key(large_crste_to_phys(crste, gfn));
 		return 0;
 	}
@@ -661,20 +658,13 @@ int dat_set_storage_key(struct kvm_s390_mmu_cache *mc, union asce asce, gfn_t gf
 	union pte *ptep;
 	int rc;
 
-again:
 	rc = dat_entry_walk(mc, gfn, asce, DAT_WALK_LEAF_ALLOC, TABLE_TYPE_PAGE_TABLE,
 			    &crstep, &ptep);
 	if (rc)
 		return rc;
 
 	if (!ptep) {
-		union crste crste = READ_ONCE(*crstep);
-
-		/* A large page has been split concurrently, try again */
-		if (!crste_leaf(crste))
-			goto again;
-
-		page_set_storage_key(large_crste_to_phys(crste, gfn), skey.skey, !nq);
+		page_set_storage_key(large_crste_to_phys(*crstep, gfn), skey.skey, !nq);
 		return 0;
 	}
 
@@ -724,24 +714,14 @@ int dat_cond_set_storage_key(struct kvm_s390_mmu_cache *mmc, union asce asce, gf
 	union pte *ptep;
 	int rc;
 
-again:
 	rc = dat_entry_walk(mmc, gfn, asce, DAT_WALK_LEAF_ALLOC, TABLE_TYPE_PAGE_TABLE,
 			    &crstep, &ptep);
 	if (rc)
 		return rc;
 
-	if (!ptep) {
-		union crste crste = READ_ONCE(*crstep);
-
-		/* A large page has been split concurrently, try again */
-		if (!crste_leaf(crste))
-			goto again;
-		if (!oldkey)
-			oldkey = &prev;
-
-		return page_cond_set_storage_key(large_crste_to_phys(crste, gfn), skey, oldkey,
+	if (!ptep)
+		return page_cond_set_storage_key(large_crste_to_phys(*crstep, gfn), skey, oldkey,
 						 nq, mr, mc);
-	}
 
 	old = pgste_get_lock(ptep);
 	pgste = old;
@@ -779,7 +759,6 @@ int dat_reset_reference_bit(union asce asce, gfn_t gfn)
 	union pte *ptep;
 	int rc;
 
-again:
 	rc = dat_entry_walk(NULL, gfn, asce, DAT_WALK_ANY, TABLE_TYPE_PAGE_TABLE, &crstep, &ptep);
 	if (rc)
 		return rc;
@@ -787,12 +766,9 @@ again:
 	if (!ptep) {
 		union crste crste = READ_ONCE(*crstep);
 
-		/* A large page has been split concurrently, try again */
-		if (!crste_leaf(crste) && !crste.h.i)
-			goto again;
-		if (!crste.s.fc1.pr)
+		if (!crste.h.fc || !crste.s.fc1.pr)
 			return 0;
-		return page_reset_referenced(large_crste_to_phys(crste, gfn));
+		return page_reset_referenced(large_crste_to_phys(*crstep, gfn));
 	}
 	old = pgste_get_lock(ptep);
 	pgste = old;

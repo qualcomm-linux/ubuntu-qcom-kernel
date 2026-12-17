@@ -641,8 +641,10 @@ static int acpi_sbs_probe(struct platform_device *pdev)
 		return -ENODEV;
 
 	sbs = kzalloc_obj(struct acpi_sbs);
-	if (!sbs)
-		return -ENOMEM;
+	if (!sbs) {
+		result = -ENOMEM;
+		goto end;
+	}
 
 	mutex_init(&sbs->lock);
 

@@ -19,7 +19,6 @@
 
 #include <asm/irq.h>
 #include <asm/loongson.h>
-#include <asm/numa.h>
 #include <asm/setup.h>
 
 DEFINE_PER_CPU(unsigned long, irq_stack);
@@ -69,7 +68,7 @@ static int __init early_pci_mcfg_parse(struct acpi_table_header *header)
 
 	for (i = 0; i < n; i++, mptr++) {
 		msi_group[i].pci_segment = mptr->pci_segment;
-		pch_group[i].node = msi_group[i].node = pa_to_nid(mptr->address);
+		pch_group[i].node = msi_group[i].node = (mptr->address >> 44) & 0xf;
 	}
 
 	return 0;

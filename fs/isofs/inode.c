@@ -818,11 +818,8 @@ root_found:
 	 * entries.  By forcing the blocksize in this way, we ensure
 	 * that we will never be required to do this.
 	 */
-	if (!sb_set_blocksize(s, orig_zonesize))
-		goto out_freesbi;
+	sb_set_blocksize(s, orig_zonesize);
 
-	sbi->s_session_start = (sector_t)vol_desc_start <<
-				(ISOFS_BLOCK_BITS - s->s_blocksize_bits);
 	sbi->s_nls_iocharset = NULL;
 
 #ifdef CONFIG_JOLIET

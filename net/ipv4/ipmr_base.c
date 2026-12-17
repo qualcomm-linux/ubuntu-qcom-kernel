@@ -28,20 +28,6 @@ void vif_device_init(struct vif_device *v,
 }
 EXPORT_SYMBOL(vif_device_init);
 
-static void __mr_free_table(struct work_struct *work)
-{
-	struct mr_table *mrt = container_of(to_rcu_work(work),
-					    struct mr_table, work);
-
-	rhltable_destroy(&mrt->mfc_hash);
-	kfree(mrt);
-}
-
-void mr_table_free(struct mr_table *mrt)
-{
-	queue_rcu_work(system_unbound_wq, &mrt->work);
-}
-
 struct mr_table *
 mr_table_alloc(struct net *net, u32 id,
 	       struct mr_table_ops *ops,
@@ -52,7 +38,7 @@ mr_table_alloc(struct net *net, u32 id,
 	struct mr_table *mrt;
 	int err;
 
-	mrt = kzalloc_obj(*mrt, GFP_KERNEL_ACCOUNT);
+	mrt = kzalloc_obj(*mrt);
 	if (!mrt)
 		return ERR_PTR(-ENOMEM);
 	mrt->id = id;
@@ -64,8 +50,6 @@ mr_table_alloc(struct net *net, u32 id,
 		kfree(mrt);
 		return ERR_PTR(err);
 	}
-
-	INIT_RCU_WORK(&mrt->work, __mr_free_table);
 	INIT_LIST_HEAD(&mrt->mfc_cache_list);
 	INIT_LIST_HEAD(&mrt->mfc_unres_queue);
 

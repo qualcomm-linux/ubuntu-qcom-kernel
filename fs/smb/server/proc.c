@@ -106,14 +106,14 @@ void ksmbd_proc_reset(void)
 		percpu_counter_set(&ksmbd_counters.counters[i], 0);
 }
 
-int ksmbd_proc_init(void)
+void ksmbd_proc_init(void)
 {
 	int i;
-	int retval = -ENOMEM;
+	int retval;
 
 	ksmbd_proc_fs = proc_mkdir("fs/ksmbd", NULL);
 	if (!ksmbd_proc_fs)
-		return retval;
+		return;
 
 	if (!proc_mkdir_mode("sessions", 0400, ksmbd_proc_fs))
 		goto err_out;
@@ -124,14 +124,11 @@ int ksmbd_proc_init(void)
 			goto err_out;
 	}
 
-	if (!ksmbd_proc_create("server", proc_show_ksmbd_stats, NULL)) {
-		retval = -ENOMEM;
+	if (!ksmbd_proc_create("server", proc_show_ksmbd_stats, NULL))
 		goto err_out;
-	}
 
 	ksmbd_proc_reset();
-	return 0;
+	return;
 err_out:
 	ksmbd_proc_cleanup();
-	return retval;
 }

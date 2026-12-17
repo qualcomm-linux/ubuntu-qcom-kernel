@@ -952,23 +952,12 @@ void ath12k_mac_get_any_chanctx_conf_iter(struct ieee80211_hw *hw,
 static struct ath12k_link_vif *ath12k_mac_get_vif_up(struct ath12k *ar)
 {
 	struct ath12k_link_vif *arvif;
-	struct cfg80211_chan_def def;
 
 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
 
 	list_for_each_entry(arvif, &ar->arvifs, list) {
-		if (!arvif->is_up)
-			continue;
-
-		/*
-		 * A deactivated MLO link keeps its vdev up in firmware but has
-		 * released its channel context, so it cannot be used to pick
-		 * the target pdev.
-		 */
-		if (ath12k_mac_vif_link_chan(arvif->ahvif->vif, arvif->link_id, &def))
-			continue;
-
-		return arvif;
+		if (arvif->is_up)
+			return arvif;
 	}
 
 	return NULL;
@@ -3541,17 +3530,13 @@ static void ath12k_peer_assoc_h_eht(struct ath12k *ar,
 static void ath12k_peer_assoc_h_mlo(struct ath12k_link_sta *arsta,
 				    struct ath12k_wmi_peer_assoc_arg *arg)
 {
-	struct ieee80211_vif *vif = ath12k_ahvif_to_vif(arsta->arvif->ahvif);
 	struct ieee80211_sta *sta = ath12k_ahsta_to_sta(arsta->ahsta);
-	const struct wiphy_iftype_ext_capab *iftype_ext_capa;
 	struct peer_assoc_mlo_params *ml = &arg->ml;
 	struct ath12k_sta *ahsta = arsta->ahsta;
 	struct ath12k_link_sta *arsta_p;
 	struct ath12k_link_vif *arvif;
 	struct ath12k_hw *ah = arsta->arvif->ar->ah;
 	unsigned long links;
-	u8 rec_max_links;
-	u8 max_links;
 	u8 link_id;
 	int i;
 
@@ -3589,31 +3574,6 @@ static void ath12k_peer_assoc_h_mlo(struct ath12k_link_sta *arsta,
 	ml->ieee_link_id = arsta->link_id;
 	ml->num_partner_links = 0;
 	ml->eml_cap = sta->eml_cap;
-
-	if (vif->type == NL80211_IFTYPE_STATION) {
-		iftype_ext_capa = cfg80211_get_iftype_ext_capa(ah->hw->wiphy,
-							       vif->type);
-		/*
-		 * MLD Capabilities and Operations uses N-1 encoding
-		 * (IEEE 802.11be Table 9-417n); firmware peer assoc uses raw N.
-		 */
-		max_links = u16_get_bits(iftype_ext_capa->mld_capa_and_ops,
-					 IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS) + 1;
-		rec_max_links =
-		    u16_get_bits(sta->ext_mld_capa_ops,
-				 IEEE80211_EHT_ML_EXT_MLD_CAPA_OP_RECO_MAX_LINKS_MASK);
-		/*
-		 * Figure 9-1074t / Table 9-417o define Recommended Max
-		 * Simultaneous Links as raw count L (0 no recommendation,
-		 * 1 reserved).
-		 */
-		if (rec_max_links <= 1 || rec_max_links > max_links)
-			rec_max_links = max_links;
-
-		ml->max_num_simultaneous_links = max_links;
-		ml->recommended_max_num_simultaneous_links = rec_max_links;
-	}
-
 	links = ahsta->links_map;
 
 	rcu_read_lock();
@@ -3813,79 +3773,6 @@ static int ath12k_mac_vif_recalc_sta_he_txbf(struct ath12k *ar,
 	return 0;
 }
 
-static int ath12k_mac_vif_recalc_sta_eht_txbf(struct ath12k *ar,
-					      struct ath12k_link_vif *arvif,
-					      struct ieee80211_link_sta *link_sta,
-					      u32 *ehtmode)
-{
-	const struct ieee80211_sta_eht_cap *peer_eht_cap;
-	const struct ieee80211_sta_eht_cap *own_eht_cap;
-	const struct ieee80211_sband_iftype_data *iftd;
-	struct ieee80211_vif *vif = arvif->ahvif->vif;
-	struct ieee80211_bss_conf *link_conf;
-	struct cfg80211_chan_def def;
-	enum nl80211_band band;
-	u8 mu_bformer;
-
-	*ehtmode = 0;
-
-	if (vif->type != NL80211_IFTYPE_STATION)
-		return -EINVAL;
-
-	link_conf = ath12k_mac_get_link_bss_conf(arvif);
-	if (!link_conf) {
-		ath12k_warn(ar->ab, "unable to access bss link conf in recalc eht txbf conf\n");
-		return -EINVAL;
-	}
-
-	if (!link_conf->eht_support || !link_sta->eht_cap.has_eht)
-		return 0;
-
-	if (WARN_ON(ath12k_mac_vif_link_chan(vif, arvif->link_id, &def)))
-		return -EINVAL;
-
-	band = def.chan->band;
-	iftd = ieee80211_get_sband_iftype_data(&ar->mac.sbands[band], vif->type);
-	if (!iftd) {
-		ath12k_dbg(ar->ab, ATH12K_DBG_MAC,
-			   "unable to access iftype data in recalc eht txbf conf\n");
-		return 0;
-	}
-
-	own_eht_cap = &iftd->eht_cap;
-	peer_eht_cap = &link_sta->eht_cap;
-
-	if (!own_eht_cap->has_eht)
-		return 0;
-
-	*ehtmode |= u32_encode_bits(EHT_DL_MUOFDMA_ENABLE, EHT_MODE_DL_OFDMA) |
-		    u32_encode_bits(EHT_UL_MUOFDMA_ENABLE, EHT_MODE_UL_OFDMA);
-
-	if ((own_eht_cap->eht_cap_elem.phy_cap_info[0] &
-	     IEEE80211_EHT_PHY_CAP0_SU_BEAMFORMEE) &&
-	    (peer_eht_cap->eht_cap_elem.phy_cap_info[0] &
-	     IEEE80211_EHT_PHY_CAP0_SU_BEAMFORMER))
-		*ehtmode |= u32_encode_bits(EHT_SU_BFEE_ENABLE, EHT_MODE_SU_TX_BFEE);
-
-	switch (link_sta->bandwidth) {
-	case IEEE80211_STA_RX_BW_320:
-		mu_bformer = IEEE80211_EHT_PHY_CAP7_MU_BEAMFORMER_320MHZ;
-		break;
-	case IEEE80211_STA_RX_BW_160:
-		mu_bformer = IEEE80211_EHT_PHY_CAP7_MU_BEAMFORMER_160MHZ;
-		break;
-	default:
-		mu_bformer = IEEE80211_EHT_PHY_CAP7_MU_BEAMFORMER_80MHZ;
-		break;
-	}
-
-	if (u32_get_bits(*ehtmode, EHT_MODE_SU_TX_BFEE) &&
-	    (peer_eht_cap->eht_cap_elem.phy_cap_info[7] & mu_bformer))
-		*ehtmode |= u32_encode_bits(EHT_MU_BFEE_ENABLE, EHT_MODE_MU_TX_BFEE);
-
-	return 0;
-}
-
 static int ath12k_mac_set_eht_txbf_conf(struct ath12k_link_vif *arvif)
 {
 	struct ath12k_vif *ahvif = arvif->ahvif;
@@ -4029,7 +3916,6 @@ static void ath12k_bss_assoc(struct ath12k *ar,
 	struct ath12k_sta *ahsta;
 	struct ath12k_dp_link_peer *peer;
 	bool is_auth = false;
-	u32 ehtmode = 0;
 	u32 hemode = 0;
 	int ret;
 	struct ath12k_dp *dp = ath12k_ab_to_dp(ar->ab);
@@ -4084,14 +3970,6 @@ static void ath12k_bss_assoc(struct ath12k *ar,
 		return;
 	}
 
-	ret = ath12k_mac_vif_recalc_sta_eht_txbf(ar, arvif, link_sta, &ehtmode);
-	if (ret) {
-		ath12k_warn(ar->ab, "failed to recalc eht txbf for vdev %i on bss %pM: %d\n",
-			    arvif->vdev_id, bss_conf->bssid, ret);
-		rcu_read_unlock();
-		return;
-	}
-
 	rcu_read_unlock();
 
 	/* keep this before ath12k_wmi_send_peer_assoc_cmd() */
@@ -4100,15 +3978,6 @@ static void ath12k_bss_assoc(struct ath12k *ar,
 	if (ret) {
 		ath12k_warn(ar->ab, "failed to submit vdev param txbf 0x%x: %d\n",
 			    hemode, ret);
-		return;
-	}
-
-	ret = ath12k_wmi_vdev_set_param_cmd(ar, arvif->vdev_id,
-					    WMI_VDEV_PARAM_SET_EHT_MU_MODE,
-					    ehtmode);
-	if (ret) {
-		ath12k_warn(ar->ab, "failed to submit vdev param eht txbf 0x%x: %d\n",
-			    ehtmode, ret);
 		return;
 	}
 
@@ -4470,8 +4339,9 @@ ath12k_mac_op_change_vif_links(struct ieee80211_hw *hw,
 			       struct ieee80211_bss_conf *ol[IEEE80211_MLD_MAX_NUM_LINKS])
 {
 	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(vif);
+	unsigned long to_remove = old_links & ~new_links;
+	unsigned long to_add = ~old_links & new_links;
 	struct ath12k_hw *ah = ath12k_hw_to_ah(hw);
-	unsigned long to_remove, to_add;
 	struct ath12k_link_vif *arvif;
 	u8 link_id;
 
@@ -4481,15 +4351,14 @@ ath12k_mac_op_change_vif_links(struct ieee80211_hw *hw,
 			   "mac vif link changed for MLD %pM old_links 0x%x new_links 0x%x\n",
 			   vif->addr, old_links, new_links);
 
-	/*
-	 * Link objects follow vif->valid_links, which mac80211 updates before
-	 * calling us. old_links/new_links only describe the active links and
-	 * must not be used to decide object lifetime.
-	 */
-	to_add = vif->valid_links & ~ahvif->links_map;
-	to_remove = ahvif->links_map & ~vif->valid_links;
-
 	for_each_set_bit(link_id, &to_add, IEEE80211_MLD_MAX_NUM_LINKS) {
+		arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
+		/* mac80211 wants to add link but driver already has the
+		 * link. This should not happen ideally.
+		 */
+		if (WARN_ON(arvif))
+			return -EINVAL;
+
 		arvif = ath12k_mac_assign_link_vif(ah, vif, link_id);
 		if (WARN_ON(!arvif))
 			return -EINVAL;
@@ -5736,25 +5605,6 @@ ath12k_mac_find_link_id_by_ar(struct ath12k_vif *ahvif, struct ath12k *ar)
 	return ATH12K_FIRST_SCAN_LINK;
 }
 
-static int ath12k_mac_set_scan_eht_cap_ie(struct ath12k *ar,
-					  struct ath12k_link_vif *arvif,
-					  const u8 *ies, size_t ies_len)
-{
-	const struct element *eht_cap;
-
-	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
-
-	eht_cap = cfg80211_find_ext_elem(WLAN_EID_EXT_EHT_CAPABILITY, ies,
-					 ies_len);
-	if (!eht_cap || eht_cap->datalen <= 1)
-		return 0;
-
-	return ath12k_wmi_vdev_set_ie(ar, arvif->vdev_id,
-				      WLAN_EID_EXTENSION,
-				      eht_cap->data, eht_cap->datalen,
-				      WMI_SET_VDEV_IE_BAND_ALL);
-}
-
 static int ath12k_mac_initiate_hw_scan(struct ieee80211_hw *hw,
 				       struct ieee80211_vif *vif,
 				       struct ieee80211_scan_request *hw_req,
@@ -5869,11 +5719,6 @@ static int ath12k_mac_initiate_hw_scan(struct ieee80211_hw *hw,
 			goto exit;
 		}
 		arg->extraie.len = req->ie_len;
-		ret = ath12k_mac_set_scan_eht_cap_ie(ar, arvif, req->ie,
-						     req->ie_len);
-		if (ret)
-			ath12k_dbg(ar->ab, ATH12K_DBG_MAC,
-				   "failed to set eht cap ie, ret %d\n", ret);
 	}
 
 	if (req->n_ssids) {
@@ -7205,13 +7050,6 @@ static int ath12k_mac_station_remove(struct ath12k *ar,
 		if (ret)
 			ath12k_warn(ar->ab, "failed to stop vdev %i: %d\n",
 				    arvif->vdev_id, ret);
-		else
-			/*
-			 * vdev is stopped in firmware now; clear the flag so
-			 * ath12k_mac_station_add() starts it again on reconnect
-			 * (vdev_start_delay targets).
-			 */
-			arvif->is_started = false;
 	}
 
 	if (sta->mlo)
@@ -7609,7 +7447,6 @@ static bool ath12k_mac_freqs_on_same_mac(struct ath12k_base *ab,
 static int ath12k_mac_mlo_sta_set_link_active(struct ath12k_base *ab,
 					      enum wmi_mlo_link_force_reason reason,
 					      enum wmi_mlo_link_force_mode mode,
-					      const u8 *ap_mld_addr,
 					      u8 *mlo_vdev_id_lst,
 					      u8 num_mlo_vdev,
 					      u8 *mlo_inactive_vdev_lst,
@@ -7622,19 +7459,11 @@ static int ath12k_mac_mlo_sta_set_link_active(struct ath12k_base *ab,
 	param.reason = reason;
 	param.force_mode = mode;
 
-	if (ap_mld_addr)
-		ether_addr_copy(param.force_cmd.ap_mld_mac_addr, ap_mld_addr);
-
-	if (mode == WMI_MLO_LINK_FORCE_MODE_ACTIVE_INACTIVE) {
-		param.ctrl_flags.overwrite_force_active_bitmap = true;
-		param.ctrl_flags.overwrite_force_inactive_bitmap = true;
-	}
-
 	for (vdev_idx = 0; vdev_idx < num_mlo_vdev; vdev_idx++) {
 		vdev_id = mlo_vdev_id_lst[vdev_idx];
 		entry_idx = vdev_id / 32;
 		entry_offset = vdev_id % 32;
-		if (entry_idx >= WMI_MLO_VDEV_BITMAP_SZ) {
+		if (entry_idx >= WMI_MLO_LINK_NUM_SZ) {
 			ath12k_warn(ab, "Invalid entry_idx %d num_mlo_vdev %d vdev %d",
 				    entry_idx, num_mlo_vdev, vdev_id);
 			return -EINVAL;
@@ -7654,7 +7483,7 @@ static int ath12k_mac_mlo_sta_set_link_active(struct ath12k_base *ab,
 			vdev_id = mlo_inactive_vdev_lst[vdev_idx];
 			entry_idx = vdev_id / 32;
 			entry_offset = vdev_id % 32;
-			if (entry_idx >= WMI_MLO_VDEV_BITMAP_SZ) {
+			if (entry_idx >= WMI_MLO_LINK_NUM_SZ) {
 				ath12k_warn(ab, "Invalid entry_idx %d num_mlo_vdev %d vdev %d",
 					    entry_idx, num_mlo_inactive_vdev, vdev_id);
 				return -EINVAL;
@@ -7696,8 +7525,6 @@ static int ath12k_mac_mlo_sta_update_link_active(struct ath12k_base *ab,
 	u8 num_mlo_vdev = 0;
 	u8 link_id;
 
-	lockdep_assert_wiphy(hw->wiphy);
-
 	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
 		arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
 		/* make sure vdev is created on this device */
@@ -7730,7 +7557,6 @@ static int ath12k_mac_mlo_sta_update_link_active(struct ath12k_base *ab,
 		mode = WMI_MLO_LINK_FORCE_MODE_INACTIVE_LINK_NUM;
 		reason = WMI_MLO_LINK_FORCE_REASON_NEW_CONNECT;
 		return ath12k_mac_mlo_sta_set_link_active(ab, reason, mode,
-							  NULL,
 							  mlo_vdev_id_lst, num_mlo_vdev,
 							  NULL, 0);
 	}
@@ -7946,7 +7772,7 @@ int ath12k_mac_op_sta_state(struct ieee80211_hw *hw,
 				ath12k_hw_warn(ah, "failed to verify assoc link setting with link id %u\n",
 					       link_id);
 				ret = -EINVAL;
-				goto free_unassign_link;
+				goto exit;
 			}
 
 			arsta->is_assoc_link = true;
@@ -8004,7 +7830,7 @@ int ath12k_mac_op_sta_state(struct ieee80211_hw *hw,
 
 			if (old_state == IEEE80211_STA_NOTEXIST &&
 			    new_state == IEEE80211_STA_NONE)
-				goto free_unassign_link;
+				goto peer_delete;
 			else
 				goto exit;
 		}
@@ -8012,14 +7838,6 @@ int ath12k_mac_op_sta_state(struct ieee80211_hw *hw,
 
 	if (ieee80211_vif_is_mld(vif) && vif->type == NL80211_IFTYPE_STATION &&
 	    old_state == IEEE80211_STA_ASSOC && new_state == IEEE80211_STA_AUTHORIZED) {
-		/*
-		 * The cached active link state is only updated while AUTHORIZED,
-		 * so reset it on each ASSOC -> AUTHORIZED. The next active-link
-		 * sync then sends the state to firmware.
-		 */
-		ahvif->fw_active_links = 0;
-		ahvif->fw_inactive_links = 0;
-
 		for_each_ar(ah, ar, i) {
 			ab = ar->ab;
 			if (prev_ab == ab)
@@ -8052,8 +7870,6 @@ int ath12k_mac_op_sta_state(struct ieee80211_hw *hw,
 	ret = 0;
 	goto exit;
 
-free_unassign_link:
-	ath12k_mac_free_unassign_link_sta(ah, ahsta, link_id);
 peer_delete:
 	ath12k_dp_peer_delete(&ah->dp_hw, sta->addr, sta);
 ml_peer_id_clear:
@@ -8261,194 +8077,6 @@ static struct ath12k_link_sta *ath12k_mac_alloc_assign_link_sta(struct ath12k_hw
 	return arsta;
 }
 
-static struct ieee80211_chanctx_conf *
-ath12k_mac_link_chanctx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-			u8 link_id)
-{
-	struct ieee80211_bss_conf *link_conf;
-
-	link_conf = wiphy_dereference(hw->wiphy, vif->link_conf[link_id]);
-	if (!link_conf)
-		return NULL;
-
-	return wiphy_dereference(hw->wiphy, link_conf->chanctx_conf);
-}
-
-struct ath12k_mlo_dev_links {
-	u8 active_vdev[IEEE80211_MLD_MAX_NUM_LINKS];
-	u8 inactive_vdev[IEEE80211_MLD_MAX_NUM_LINKS];
-	u32 active_freq[IEEE80211_MLD_MAX_NUM_LINKS];
-	unsigned int num_active;
-	unsigned int num_inactive;
-};
-
-static u16 ath12k_mac_mlo_vif_active_links(struct ieee80211_hw *hw,
-					   struct ieee80211_vif *vif,
-					   unsigned long links)
-{
-	u16 active = 0;
-	u8 link_id;
-
-	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
-		if (ath12k_mac_link_chanctx(hw, vif, link_id))
-			active |= BIT(link_id);
-	}
-
-	return active;
-}
-
-static void ath12k_mac_mlo_sta_collect_dev_links(struct ieee80211_hw *hw,
-						 struct ath12k_vif *ahvif,
-						 struct ath12k_base *ab,
-						 unsigned long links,
-						 struct ath12k_mlo_dev_links *dl)
-{
-	struct ieee80211_chanctx_conf *conf;
-	struct ath12k_link_vif *arvif;
-	u8 link_id;
-
-	dl->num_active = 0;
-	dl->num_inactive = 0;
-
-	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
-		arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
-		if (!arvif || !arvif->is_created || arvif->ar->ab != ab)
-			continue;
-
-		conf = ath12k_mac_link_chanctx(hw, ahvif->vif, link_id);
-		if (!conf) {
-			dl->inactive_vdev[dl->num_inactive++] = arvif->vdev_id;
-			continue;
-		}
-
-		dl->active_freq[dl->num_active] = conf->def.chan->center_freq;
-		dl->active_vdev[dl->num_active++] = arvif->vdev_id;
-	}
-}
-
-static bool ath12k_mac_mlo_dev_same_mac(struct ath12k_base *ab,
-					const struct ath12k_mlo_dev_links *dl)
-{
-	return dl->num_active == 2 &&
-	       ath12k_mac_freqs_on_same_mac(ab, dl->active_freq[0],
-					    dl->active_freq[1]);
-}
-
-static int ath12k_mac_mlo_sta_send_inactive_link_num(struct ath12k_base *ab,
-						     struct ath12k_mlo_dev_links *dl)
-{
-	return ath12k_mac_mlo_sta_set_link_active(ab,
-						  WMI_MLO_LINK_FORCE_REASON_NEW_CONNECT,
-						  WMI_MLO_LINK_FORCE_MODE_INACTIVE_LINK_NUM,
-						  NULL, dl->active_vdev, dl->num_active,
-						  NULL, 0);
-}
-
-static int ath12k_mac_mlo_sta_send_set_active(struct ath12k_base *ab,
-					      struct ieee80211_vif *vif,
-					      struct ath12k_mlo_dev_links *dl)
-{
-	struct ath12k_mlo_link_set_active_req *req;
-	enum wmi_mlo_link_force_mode mode;
-	int ret;
-
-	req = kzalloc_obj(*req);
-	if (!req)
-		return -ENOMEM;
-
-	init_completion(&req->done);
-	rcu_assign_pointer(ab->mlo_link_set_active_req, req);
-
-	mode = dl->num_inactive ? WMI_MLO_LINK_FORCE_MODE_ACTIVE_INACTIVE :
-				  WMI_MLO_LINK_FORCE_MODE_ACTIVE;
-
-	ret = ath12k_mac_mlo_sta_set_link_active(ab,
-						 WMI_MLO_LINK_FORCE_REASON_NEW_CONNECT,
-						 mode, vif->cfg.ap_addr,
-						 dl->active_vdev, dl->num_active,
-						 dl->inactive_vdev, dl->num_inactive);
-
-	if (!ret && !wait_for_completion_timeout(&req->done,
-						 ATH12K_MLO_LINK_SET_ACTIVE_TIMEOUT_HZ)) {
-		ath12k_warn(ab, "timeout waiting for mlo set active links resp\n");
-		ret = -ETIMEDOUT;
-	}
-
-	if (!ret && req->status)
-		ret = -EIO;
-
-	rcu_assign_pointer(ab->mlo_link_set_active_req, NULL);
-	kfree_rcu(req, rcu_head);
-
-	return ret;
-}
-
-static int ath12k_mac_mlo_sta_sync_active_links(struct ath12k_hw *ah,
-						struct ath12k_vif *ahvif,
-						struct ath12k_sta *ahsta,
-						struct ieee80211_sta *sta)
-{
-	struct ath12k_base *ab, *prev_ab = NULL;
-	struct ieee80211_hw *hw = ah->hw;
-	struct ath12k_mlo_dev_links dl;
-	unsigned long links;
-	u16 active, inactive;
-	struct ath12k *ar;
-	int ret;
-	int i;
-
-	lockdep_assert_wiphy(hw->wiphy);
-
-	links = ahsta->links_map & ahvif->links_map;
-
-	/*
-	 * A link holding a channel context is active. The links of an MLO STA
-	 * can be on different devices, so the active set is derived over all
-	 * links and each device is then programmed with the links it holds.
-	 */
-	active = ath12k_mac_mlo_vif_active_links(hw, ahvif->vif, links);
-	inactive = links & ~active;
-
-	if (!active) {
-		ath12k_hw_warn(ah, "no active link for sta %pM\n", sta->addr);
-		return -EINVAL;
-	}
-
-	if (active == ahvif->fw_active_links &&
-	    inactive == ahvif->fw_inactive_links)
-		return 0;
-
-	for_each_ar(ah, ar, i) {
-		ab = ar->ab;
-		if (ab == prev_ab)
-			continue;
-		prev_ab = ab;
-
-		ath12k_mac_mlo_sta_collect_dev_links(hw, ahvif, ab, links, &dl);
-
-		if (!dl.num_active && !dl.num_inactive)
-			continue;
-
-		if (!dl.num_active) {
-			ath12k_hw_warn(ah,
-				       "cannot deactivate all STA links on a device\n");
-			return -EOPNOTSUPP;
-		}
-
-		if (ath12k_mac_mlo_dev_same_mac(ab, &dl))
-			ret = ath12k_mac_mlo_sta_send_inactive_link_num(ab, &dl);
-		else
-			ret = ath12k_mac_mlo_sta_send_set_active(ab, ahvif->vif, &dl);
-		if (ret)
-			return ret;
-	}
-
-	ahvif->fw_active_links = active;
-	ahvif->fw_inactive_links = inactive;
-
-	return 0;
-}
-
 int ath12k_mac_op_change_sta_links(struct ieee80211_hw *hw,
 				   struct ieee80211_vif *vif,
 				   struct ieee80211_sta *sta,
@@ -8456,21 +8084,25 @@ int ath12k_mac_op_change_sta_links(struct ieee80211_hw *hw,
 {
 	struct ath12k_vif *ahvif = ath12k_vif_to_ahvif(vif);
 	struct ath12k_sta *ahsta = ath12k_sta_to_ahsta(sta);
-	unsigned long to_create, to_remove;
 	struct ath12k_hw *ah = hw->priv;
 	struct ath12k_link_vif *arvif;
 	struct ath12k_link_sta *arsta;
+	unsigned long valid_links;
 	struct ath12k *ar;
-	int ret = 0;
 	u8 link_id;
+	int ret;
 
 	lockdep_assert_wiphy(hw->wiphy);
 
-	to_create = sta->valid_links & ~ahsta->links_map;
-	to_remove = ahsta->links_map & ~sta->valid_links;
-
 	if (!sta->valid_links)
 		return -EINVAL;
+
+	/* Firmware does not support removal of one of link stas. All sta
+	 * would be removed during ML STA delete in sta_state(), hence link
+	 * sta removal is not handled here.
+	 */
+	if (new_links < old_links)
+		return 0;
 
 	if (ahsta->ml_peer_id == ATH12K_MLO_PEER_ID_INVALID) {
 		ath12k_hw_warn(ah, "unable to add link for ml sta %pM", sta->addr);
@@ -8481,17 +8113,11 @@ int ath12k_mac_op_change_sta_links(struct ieee80211_hw *hw,
 	if (WARN_ON(ahsta->links_map == 0))
 		return -EINVAL;
 
-	/*
-	 * Firmware does not support removal of one of link stas. All sta
-	 * would be removed during ML STA delete in sta_state(), hence link
-	 * sta removal is not handled here.
-	 */
-	if (to_remove)
-		ath12k_generic_dbg(ATH12K_DBG_MAC,
-				   "ignoring link sta removal 0x%lx for %pM\n",
-				   to_remove, sta->addr);
+	valid_links = new_links;
+	for_each_set_bit(link_id, &valid_links, IEEE80211_MLD_MAX_NUM_LINKS) {
+		if (ahsta->links_map & BIT(link_id))
+			continue;
 
-	for_each_set_bit(link_id, &to_create, IEEE80211_MLD_MAX_NUM_LINKS) {
 		arvif = wiphy_dereference(hw->wiphy, ahvif->link[link_id]);
 		if (!arvif || !arvif->is_created)
 			continue;
@@ -8513,20 +8139,7 @@ int ath12k_mac_op_change_sta_links(struct ieee80211_hw *hw,
 		}
 	}
 
-	/*
-	 * Active-links are only meaningful once the sta is authorized. Before
-	 * that, the connect path in sta_state() programs firmware.
-	 */
-	if (sta->mlo && vif->type == NL80211_IFTYPE_STATION &&
-	    ahsta->state == IEEE80211_STA_AUTHORIZED) {
-		ret = ath12k_mac_mlo_sta_sync_active_links(ah, ahvif, ahsta, sta);
-		if (ret)
-			ath12k_hw_warn(ah,
-				       "failed to sync mlo active links for sta %pM: %d\n",
-				       sta->addr, ret);
-	}
-
-	return ret;
+	return 0;
 }
 EXPORT_SYMBOL(ath12k_mac_op_change_sta_links);
 
@@ -9275,7 +8888,8 @@ static void ath12k_mac_copy_eht_cap(struct ath12k *ar,
 
 	memset(eht_cap, 0, sizeof(struct ieee80211_sta_eht_cap));
 
-	if (!ath12k_is_11be_enabled(ar->ab))
+	if (!(test_bit(WMI_TLV_SERVICE_11BE, ar->ab->wmi_ab.svc_map)) ||
+	    ath12k_acpi_get_disable_11be(ar->ab))
 		return;
 
 	eht_cap->has_eht = true;
@@ -9889,7 +9503,6 @@ u8 ath12k_mac_get_tx_link(struct ieee80211_sta *sta, struct ieee80211_vif *vif,
 	struct ieee80211_link_sta *link_sta;
 	struct ieee80211_bss_conf *bss_conf;
 	struct ath12k_sta *ahsta;
-	bool req_unspecified_link = (link == IEEE80211_LINK_UNSPECIFIED);
 
 	/* Use the link id passed or the default vif link */
 	if (!sta) {
@@ -9935,33 +9548,6 @@ u8 ath12k_mac_get_tx_link(struct ieee80211_sta *sta, struct ieee80211_vif *vif,
 	if (!ieee80211_is_mgmt(hdr->frame_control))
 		return link;
 
-	/*
-	 * Keep ML management Tx on an active link only when mac80211 did
-	 * not request a specific link and the selected link is inactive.
-	 */
-	if (req_unspecified_link && !(vif->active_links & BIT(link))) {
-		unsigned long tx_links = vif->active_links;
-		unsigned long peer_tx_links;
-
-		if (!tx_links)
-			goto out_keep_link;
-
-		peer_tx_links = tx_links & sta->valid_links;
-
-		/*
-		 * Prefer links that are both active on the vif and valid for
-		 * this MLO peer. If no overlap exists, fall back to vif
-		 * active links.
-		 */
-		if (peer_tx_links)
-			tx_links = peer_tx_links;
-		else
-			WARN_ON_ONCE(1);
-
-		link = __ffs(tx_links);
-	}
-
-out_keep_link:
 	/* Perform address conversion for ML STA Tx */
 	bss_conf = rcu_dereference(vif->link_conf[link]);
 	link_sta = rcu_dereference(sta->link[link]);
@@ -10916,8 +10502,22 @@ int ath12k_mac_vdev_create(struct ath12k *ar, struct ath12k_link_vif *arvif)
 
 err_peer_del:
 	if (ahvif->vdev_type == WMI_VDEV_TYPE_AP) {
-		/* ignore return value: propagate the original error */
-		ath12k_peer_delete(ar, arvif->vdev_id, arvif->bssid);
+		reinit_completion(&ar->peer_delete_done);
+
+		ret = ath12k_wmi_send_peer_delete_cmd(ar, arvif->bssid,
+						      arvif->vdev_id);
+		if (ret) {
+			ath12k_warn(ar->ab, "failed to delete peer vdev_id %d addr %pM\n",
+				    arvif->vdev_id, arvif->bssid);
+			goto err_dp_peer_del;
+		}
+
+		ret = ath12k_wait_for_peer_delete_done(ar, arvif->vdev_id,
+						       arvif->bssid);
+		if (ret)
+			goto err_dp_peer_del;
+
+		ar->num_peers--;
 	}
 
 err_dp_peer_del:
@@ -11591,8 +11191,6 @@ ath12k_mac_mlo_get_vdev_args(struct ath12k_link_vif *arvif,
 
 	ml_arg->assoc_link = arvif->is_sta_assoc_link;
 
-	ml_arg->ieee_link_id = arvif->link_id;
-
 	partner_info = ml_arg->partner_info;
 
 	links = ahvif->links_map;
@@ -11616,7 +11214,6 @@ ath12k_mac_mlo_get_vdev_args(struct ath12k_link_vif *arvif,
 
 		partner_info->vdev_id = arvif_p->vdev_id;
 		partner_info->hw_link_id = arvif_p->ar->pdev->hw_link_id;
-		partner_info->ieee_link_id = arvif_p->link_id;
 		ether_addr_copy(partner_info->addr, link_conf->addr);
 		ml_arg->num_partner_links++;
 		partner_info++;
@@ -11734,7 +11331,6 @@ ath12k_mac_vdev_start_restart(struct ath12k_link_vif *arvif,
 	}
 
 	ar->num_started_vdevs++;
-	arvif->started_chandef = *chandef;
 	ath12k_dbg(ab, ATH12K_DBG_MAC,  "vdev %pM started, vdev_id %d\n",
 		   ahvif->vif->addr, arvif->vdev_id);
 
@@ -11940,9 +11536,6 @@ ath12k_mac_update_vif_chan(struct ath12k *ar,
 			monitor_vif = true;
 			continue;
 		}
-
-		if (WARN_ON(!arvif))
-			continue;
 
 		ath12k_dbg(ab, ATH12K_DBG_MAC,
 			   "mac chanctx switch vdev_id %i freq %u->%u width %d->%d\n",
@@ -12591,32 +12184,9 @@ ath12k_mac_op_assign_vif_chanctx(struct ieee80211_hw *hw,
 		goto out;
 	}
 
-	if (arvif->is_started) {
-		if (WARN_ON(ahvif->vdev_type != WMI_VDEV_TYPE_STA)) {
-			ret = -EBUSY;
-			goto out;
-		}
-
-		if (cfg80211_chandef_identical(&arvif->started_chandef, &ctx->def)) {
-			ath12k_dbg(ab, ATH12K_DBG_MAC,
-				   "vdev %d still started on same channel, skip restart\n",
-				   arvif->vdev_id);
-			return 0;
-		}
-
-		if (arvif->is_up) {
-			ret = ath12k_mac_vdev_restart(arvif, ctx);
-		} else {
-			ret = ath12k_mac_vdev_stop(arvif);
-			if (!ret)
-				ret = ath12k_mac_vdev_start(arvif, ctx);
-		}
-
-		if (ret)
-			ath12k_warn(ab, "failed to restart vdev %i addr %pM on freq %d: %d\n",
-				    arvif->vdev_id, vif->addr,
-				    ctx->def.chan->center_freq, ret);
-		return ret;
+	if (WARN_ON(arvif->is_started)) {
+		ret = -EBUSY;
+		goto out;
 	}
 
 	if (ahvif->vdev_type == WMI_VDEV_TYPE_MONITOR) {
@@ -12681,7 +12251,7 @@ ath12k_mac_op_unassign_vif_chanctx(struct ieee80211_hw *hw,
 		   "mac chanctx unassign ptr %p vdev_id %i\n",
 		   ctx, arvif->vdev_id);
 
-	WARN_ON(ahvif->vdev_type != WMI_VDEV_TYPE_STA && !arvif->is_started);
+	WARN_ON(!arvif->is_started);
 
 	if (ahvif->vdev_type == WMI_VDEV_TYPE_MONITOR) {
 		ret = ath12k_mac_monitor_stop(ar);
@@ -12698,14 +12268,8 @@ ath12k_mac_op_unassign_vif_chanctx(struct ieee80211_hw *hw,
 		if (ret)
 			ath12k_warn(ab, "failed to stop vdev %i: %d\n",
 				    arvif->vdev_id, ret);
-		arvif->is_started = false;
 	}
-
-	/*
-	 * is_started is intentionally not cleared for a STA vdev: it is not
-	 * stopped here, so the flag has to keep matching the firmware state.
-	 * assign_vif_chanctx() restarts it if the channel changed.
-	 */
+	arvif->is_started = false;
 
 	if (test_bit(WMI_TLV_SERVICE_11D_OFFLOAD, ab->wmi_ab.svc_map) &&
 	    ahvif->vdev_type == WMI_VDEV_TYPE_STA &&
@@ -12728,85 +12292,23 @@ ath12k_mac_op_switch_vif_chanctx(struct ieee80211_hw *hw,
 				 int n_vifs,
 				 enum ieee80211_chanctx_switch_mode mode)
 {
-	struct ath12k *curr_ar, *new_ar, *group_ar;
-	struct ieee80211_vif_chanctx_switch *v;
-	int i, j, count = 0;
+	struct ath12k *ar;
 
 	lockdep_assert_wiphy(hw->wiphy);
 
-	if (n_vifs == 0)
-		return 0;
+	ar = ath12k_get_ar_by_ctx(hw, vifs->old_ctx);
+	if (!ar)
+		return -EINVAL;
 
-	struct ath12k **ar_map __free(kfree) = kzalloc_objs(*ar_map, n_vifs);
+	/* Switching channels across radio is not allowed */
+	if (ar != ath12k_get_ar_by_ctx(hw, vifs->new_ctx))
+		return -EINVAL;
 
-	if (!ar_map)
-		return -ENOMEM;
+	ath12k_dbg(ar->ab, ATH12K_DBG_MAC,
+		   "mac chanctx switch n_vifs %d mode %d\n",
+		   n_vifs, mode);
+	ath12k_mac_update_vif_chan(ar, vifs, n_vifs);
 
-	for (i = 0; i < n_vifs; i++) {
-		v = &vifs[i];
-
-		if (v->old_ctx->def.chan->band != v->new_ctx->def.chan->band) {
-			ath12k_generic_dbg(ATH12K_DBG_MAC,
-					   "mac chanctx switch band change not supported\n");
-			return -EOPNOTSUPP;
-		}
-
-		curr_ar = ath12k_get_ar_by_ctx(hw, v->old_ctx);
-		new_ar = ath12k_get_ar_by_ctx(hw, v->new_ctx);
-
-		if (!curr_ar || !new_ar) {
-			ath12k_generic_dbg(ATH12K_DBG_MAC,
-					   "unable to determine device for the passed channel ctx\n");
-			ath12k_generic_dbg(ATH12K_DBG_MAC,
-					   "Old freq %d MHz (device %s) to new freq %d MHz (device %s)\n",
-					   v->old_ctx->def.chan->center_freq,
-					   curr_ar ? "valid" : "invalid",
-					   v->new_ctx->def.chan->center_freq,
-					   new_ar ? "valid" : "invalid");
-			return -EINVAL;
-		}
-
-		/* Switching a vif between two radios is not allowed */
-		if (curr_ar != new_ar) {
-			ath12k_dbg(curr_ar->ab, ATH12K_DBG_MAC,
-				   "mac chanctx switch to another radio not supported\n");
-			return -EOPNOTSUPP;
-		}
-
-		ar_map[i] = curr_ar;
-	}
-
-	/* Group vifs by radio (ar) and process each group independently. */
-	bool *processed __free(kfree) = kzalloc_objs(*processed, n_vifs);
-
-	if (!processed)
-		return -ENOMEM;
-
-	struct ieee80211_vif_chanctx_switch *group_vifs __free(kfree) =
-						kzalloc_objs(*group_vifs, n_vifs);
-
-	if (!group_vifs)
-		return -ENOMEM;
-
-	for (i = 0; i < n_vifs; i++) {
-		if (processed[i])
-			continue;
-
-		group_ar = ar_map[i];
-
-		count = 0;
-		for (j = 0; j < n_vifs; j++) {
-			if (!processed[j] && ar_map[j] == group_ar) {
-				group_vifs[count++] = vifs[j];
-				processed[j] = true;
-			}
-		}
-
-		ath12k_dbg(group_ar->ab, ATH12K_DBG_MAC,
-			   "mac chanctx switch n_vifs %d mode %d\n",
-			   count, mode);
-		ath12k_mac_update_vif_chan(group_ar, group_vifs, count);
-	}
 	return 0;
 }
 EXPORT_SYMBOL(ath12k_mac_op_switch_vif_chanctx);
@@ -13914,54 +13416,53 @@ ath12k_mac_update_bss_chan_survey(struct ath12k *ar,
 int ath12k_mac_op_get_survey(struct ieee80211_hw *hw, int idx,
 			     struct survey_info *survey)
 {
-	struct ath12k_hw *ah = hw->priv;
 	struct ath12k *ar;
 	struct ieee80211_supported_band *sband;
-	struct survey_info *ah_survey;
-	int sband_idx = idx;
+	struct survey_info *ar_survey;
+	int orig_idx = idx;
 
 	lockdep_assert_wiphy(hw->wiphy);
 
-	if (sband_idx >= ATH12K_NUM_CHANS)
+	if (idx >= ATH12K_NUM_CHANS)
 		return -ENOENT;
 
 	sband = hw->wiphy->bands[NL80211_BAND_2GHZ];
-	if (sband && sband_idx >= sband->n_channels) {
-		sband_idx -= sband->n_channels;
+	if (sband && idx >= sband->n_channels) {
+		idx -= sband->n_channels;
 		sband = NULL;
 	}
 
 	if (!sband)
 		sband = hw->wiphy->bands[NL80211_BAND_5GHZ];
-	if (sband && sband_idx >= sband->n_channels) {
-		sband_idx -= sband->n_channels;
+	if (sband && idx >= sband->n_channels) {
+		idx -= sband->n_channels;
 		sband = NULL;
 	}
 
 	if (!sband)
 		sband = hw->wiphy->bands[NL80211_BAND_6GHZ];
 
-	if (!sband || sband_idx >= sband->n_channels)
+	if (!sband || idx >= sband->n_channels)
 		return -ENOENT;
 
-	ar = ath12k_mac_get_ar_by_chan(hw, &sband->channels[sband_idx]);
+	ar = ath12k_mac_get_ar_by_chan(hw, &sband->channels[idx]);
 	if (!ar) {
-		if (sband->channels[sband_idx].flags & IEEE80211_CHAN_DISABLED) {
+		if (sband->channels[idx].flags & IEEE80211_CHAN_DISABLED) {
 			memset(survey, 0, sizeof(*survey));
 			return 0;
 		}
 		return -ENOENT;
 	}
 
-	ah_survey = &ah->survey[idx];
+	ar_survey = &ar->survey[orig_idx];
 
-	ath12k_mac_update_bss_chan_survey(ar, &sband->channels[sband_idx]);
+	ath12k_mac_update_bss_chan_survey(ar, &sband->channels[idx]);
 
-	scoped_guard(spinlock_bh, &ah->survey_lock) {
-		memcpy(survey, ah_survey, sizeof(*survey));
-	}
+	spin_lock_bh(&ar->data_lock);
+	memcpy(survey, ar_survey, sizeof(*survey));
+	spin_unlock_bh(&ar->data_lock);
 
-	survey->channel = &sband->channels[sband_idx];
+	survey->channel = &sband->channels[idx];
 
 	if (ar->rx_channel == survey->channel)
 		survey->filled |= SURVEY_INFO_IN_USE;
@@ -14971,8 +14472,7 @@ static const u8 ath12k_if_types_ext_capa_ap[] = {
 	[10] = WLAN_EXT_CAPA11_EMA_SUPPORT,
 };
 
-static const struct wiphy_iftype_ext_capab
-ath12k_iftypes_ext_capa_template[ATH12K_WIPHY_IFTYPE_EXT_CAPA_MAX] = {
+static struct wiphy_iftype_ext_capab ath12k_iftypes_ext_capa[] = {
 	{
 		.extended_capabilities = ath12k_if_types_ext_capa,
 		.extended_capabilities_mask = ath12k_if_types_ext_capa,
@@ -15217,25 +14717,12 @@ static int ath12k_mac_hw_register(struct ath12k_hw *ah)
 	 */
 	wiphy->flags |= WIPHY_FLAG_DISABLE_WEXT;
 
-	memcpy(ah->iftypes_ext_capa, ath12k_iftypes_ext_capa_template,
-	       sizeof(ah->iftypes_ext_capa));
-
-	/*
-	 * Copy over MLO related capabilities received from
-	 * WMI_SERVICE_READY_EXT2_EVENT if mlo_capable is set.
+	/* Copy over MLO related capabilities received from
+	 * WMI_SERVICE_READY_EXT2_EVENT if single_chip_mlo_supp is set.
 	 */
 	if (ab->ag->mlo_capable) {
-		for (i = 0; i < ARRAY_SIZE(ah->iftypes_ext_capa); i++) {
-			enum nl80211_iftype iftype = ah->iftypes_ext_capa[i].iftype;
-
-			if (iftype != NL80211_IFTYPE_STATION &&
-			    iftype != NL80211_IFTYPE_AP)
-				continue;
-
-			ah->iftypes_ext_capa[i].eml_capabilities = cap->eml_cap;
-			ah->iftypes_ext_capa[i].mld_capa_and_ops = cap->mld_cap;
-		}
-
+		ath12k_iftypes_ext_capa[2].eml_capabilities = cap->eml_cap;
+		ath12k_iftypes_ext_capa[2].mld_capa_and_ops = cap->mld_cap;
 		wiphy->flags |= WIPHY_FLAG_SUPPORTS_MLO;
 
 		ieee80211_hw_set(hw, MLO_MCAST_MULTI_LINK_TX);
@@ -15262,8 +14749,8 @@ static int ath12k_mac_hw_register(struct ath12k_hw *ah)
 	wiphy->cipher_suites = cipher_suites;
 	wiphy->n_cipher_suites = ARRAY_SIZE(cipher_suites);
 
-	wiphy->iftype_ext_capab = ah->iftypes_ext_capa;
-	wiphy->num_iftype_ext_capab = ARRAY_SIZE(ah->iftypes_ext_capa);
+	wiphy->iftype_ext_capab = ath12k_iftypes_ext_capa;
+	wiphy->num_iftype_ext_capab = ARRAY_SIZE(ath12k_iftypes_ext_capa);
 
 	wiphy->mbssid_max_interfaces = mbssid_max_interfaces;
 	wiphy->ema_max_profile_periodicity = TARGET_EMA_MAX_PROFILE_PERIOD;
@@ -15331,49 +14818,28 @@ static int ath12k_mac_hw_register(struct ath12k_hw *ah)
 		wiphy->interface_modes &= ~BIT(NL80211_IFTYPE_MONITOR);
 
 	for_each_ar(ah, ar, i) {
-		struct ath12k_base *this_ab = ar->ab;
-
 		/* Apply the regd received during initialization */
 		ret = ath12k_regd_update(ar, true);
 		if (ret) {
-			ath12k_err(this_ab, "ath12k regd update failed: %d\n", ret);
+			ath12k_err(ar->ab, "ath12k regd update failed: %d\n", ret);
 			goto err_unregister_hw;
 		}
 
-		if (this_ab->hw_params->current_cc_support) {
+		if (ar->ab->hw_params->current_cc_support && ab->new_alpha2[0]) {
 			struct wmi_set_current_country_arg current_cc = {};
-			struct ieee80211_regdomain *default_regd;
-			bool same_cc = false;
 
-			spin_lock_bh(&this_ab->base_lock);
-			memcpy(&current_cc.alpha2, this_ab->new_alpha2, 2);
-			spin_unlock_bh(&this_ab->base_lock);
-
-			if (!current_cc.alpha2[0])
-				goto fw_stats_init;
-
-			memcpy(&ar->alpha2, current_cc.alpha2, 2);
-
-			spin_lock_bh(&this_ab->base_lock);
-			default_regd = this_ab->default_regd[ar->pdev_idx];
-			if (default_regd)
-				same_cc = !memcmp(default_regd->alpha2,
-						  current_cc.alpha2, 2);
-			spin_unlock_bh(&this_ab->base_lock);
-
-			if (same_cc)
-				goto fw_stats_init;
+			memcpy(&current_cc.alpha2, ab->new_alpha2, 2);
+			memcpy(&ar->alpha2, ab->new_alpha2, 2);
 
 			reinit_completion(&ar->regd_update_completed);
 
 			ret = ath12k_wmi_send_set_current_country_cmd(ar, &current_cc);
 			if (ret)
-				ath12k_warn(this_ab,
+				ath12k_warn(ar->ab,
 					    "failed set cc code for mac register: %d\n",
 					    ret);
 		}
 
-fw_stats_init:
 		ath12k_fw_stats_init(ar);
 		ath12k_debugfs_register(ar);
 	}
@@ -15428,11 +14894,11 @@ static void ath12k_mac_setup(struct ath12k *ar)
 	spin_lock_init(&ar->dp.ppdu_list_lock);
 	INIT_LIST_HEAD(&ar->arvifs);
 	INIT_LIST_HEAD(&ar->dp.ppdu_stats_info);
-	INIT_LIST_HEAD(&ar->peer_delete_waits);
 
 	init_completion(&ar->vdev_setup_done);
 	init_completion(&ar->vdev_delete_done);
 	init_completion(&ar->peer_assoc_done);
+	init_completion(&ar->peer_delete_done);
 	init_completion(&ar->install_key_done);
 	init_completion(&ar->bss_survey_done);
 	init_completion(&ar->scan.started);
@@ -15677,7 +15143,6 @@ static struct ath12k_hw *ath12k_mac_hw_allocate(struct ath12k_hw_group *ag,
 	mutex_init(&ah->hw_mutex);
 	init_completion(&ah->peer_ml_id_done);
 
-	spin_lock_init(&ah->survey_lock);
 	spin_lock_init(&ah->dp_hw.peer_lock);
 	INIT_LIST_HEAD(&ah->dp_hw.dp_peers_list);
 
@@ -15692,7 +15157,6 @@ static struct ath12k_hw *ath12k_mac_hw_allocate(struct ath12k_hw_group *ag,
 		ar->hw_link_id = pdev->hw_link_id;
 		ar->pdev = pdev;
 		ar->pdev_idx = pdev_idx;
-		ar->radio_idx = i;
 		pdev->ar = ar;
 
 		ag->hw_links[ar->hw_link_id].device_id = ab->device_id;
@@ -15761,6 +15225,7 @@ int ath12k_mac_allocate(struct ath12k_hw_group *ag)
 		if (!ab)
 			continue;
 
+		ath12k_debugfs_pdev_create(ab);
 		ath12k_mac_set_device_defaults(ab);
 		total_radio += ab->num_radios;
 	}

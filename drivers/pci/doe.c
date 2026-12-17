@@ -208,9 +208,8 @@ static int pci_doe_sysfs_feature_populate(struct pci_dev *pdev,
 				pci_warn(pdev, "Failed adding %s to sysfs group\n",
 					 attrs[i].attr.name);
 				goto fail;
-			}
-			kfree(attrs[i].attr.name);
-			attrs[i].attr.name = NULL;
+			} else
+				kfree(attrs[i].attr.name);
 		}
 	}
 

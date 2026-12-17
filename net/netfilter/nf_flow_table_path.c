@@ -50,9 +50,6 @@ static int nft_dev_fill_forward_path(const struct nf_flow_route *route,
 {
 	const void *daddr = &ct->tuplehash[!dir].tuple.src.u3;
 	struct net_device *dev = dst_cache->dev;
-	struct net_device_path_ctx ctx = {
-		.dev = dev,
-	};
 	struct neighbour *n;
 	u8 nud_state;
 
@@ -75,9 +72,7 @@ static int nft_dev_fill_forward_path(const struct nf_flow_route *route,
 		return -1;
 
 out:
-	ether_addr_copy(ctx.daddr, ha);
-
-	return dev_fill_forward_path(&ctx, stack);
+	return dev_fill_forward_path(dev, ha, stack);
 }
 
 struct nft_forward_info {

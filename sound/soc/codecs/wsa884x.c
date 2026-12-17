@@ -720,11 +720,10 @@
 
 /*
  * Device will report senseless data in many cases, so discard any measurements
- * outside of the two-point trim range. Do not narrow this to ambient: a
- * speaker that has been playing easily runs well above 45 degC.
+ * outside of valid range.
  */
-#define WSA884X_LOW_TEMP_THRESHOLD	WSA884X_T1_TEMP
-#define WSA884X_HIGH_TEMP_THRESHOLD	WSA884X_T2_TEMP
+#define WSA884X_LOW_TEMP_THRESHOLD	5
+#define WSA884X_HIGH_TEMP_THRESHOLD	45
 
 struct wsa884x_priv {
 	struct regmap *regmap;
@@ -1932,8 +1931,8 @@ static int wsa884x_get_temp(struct wsa884x_priv *wsa884x, long *temp)
 	dev_dbg(wsa884x->dev, "Measured temp %ld (dmeas=%d, d1=%d, d2=%d)\n",
 		val, dmeas, d1, d2);
 
-	if (val >= WSA884X_LOW_TEMP_THRESHOLD &&
-	    val <= WSA884X_HIGH_TEMP_THRESHOLD) {
+	if ((val > WSA884X_LOW_TEMP_THRESHOLD) &&
+	    (val < WSA884X_HIGH_TEMP_THRESHOLD)) {
 		wsa884x->temperature = val;
 		*temp = val * 1000;
 		ret = 0;

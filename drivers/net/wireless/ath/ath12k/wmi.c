@@ -201,10 +201,6 @@ static const struct ath12k_wmi_tlv_policy ath12k_wmi_tlv_policies[] = {
 		.min_len = sizeof(struct wmi_per_chain_rssi_stat_params) },
 	[WMI_TAG_OBSS_COLOR_COLLISION_EVT] = {
 		.min_len = sizeof(struct wmi_obss_color_collision_event) },
-	[WMI_TAG_PDEV_CSA_SWITCH_COUNT_STATUS_EVENT] = {
-		.min_len = sizeof(struct ath12k_wmi_pdev_csa_event) },
-	[WMI_TAG_MLO_LINK_SET_ACTIVE_RESP_EVENT] = {
-		.min_len = sizeof(struct wmi_mlo_link_set_active_resp_event) },
 };
 
 __le32 ath12k_wmi_tlv_hdr(u32 cmd, u32 len)
@@ -318,13 +314,6 @@ ath12k_wmi_tlv_parse_alloc(struct ath12k_base *ab,
 	}
 
 	return tb;
-}
-
-static u32 ath12k_wmi_tlv_data_len(const void *data)
-{
-	const struct wmi_tlv *tlv = (const struct wmi_tlv *)data - 1;
-
-	return le32_get_bits(tlv->header, WMI_TLV_LEN);
 }
 
 static int ath12k_wmi_cmd_send_nowait(struct ath12k_wmi_pdev *wmi, struct sk_buff *skb,
@@ -1183,14 +1172,10 @@ int ath12k_wmi_vdev_start(struct ath12k *ar, struct wmi_vdev_start_req_arg *arg,
 				   le32_encode_bits(arg->ml.link_add,
 						    ATH12K_WMI_FLAG_MLO_LINK_ADD) |
 				   le32_encode_bits(arg->ml.assoc_link,
-						    ATH12K_WMI_FLAG_MLO_START_AS_ACTIVE) |
-				   cpu_to_le32(ATH12K_WMI_FLAG_MLO_IEEE_LINK_IDX_VALID);
+						    ATH12K_WMI_FLAG_MLO_START_AS_ACTIVE);
 
-		ml_params->ieee_link_id = cpu_to_le32(arg->ml.ieee_link_id);
-
-		ath12k_dbg(ar->ab, ATH12K_DBG_WMI, "vdev %u start link_id %u ml flags 0x%x\n",
-			   arg->vdev_id, arg->ml.ieee_link_id,
-			   le32_to_cpu(ml_params->flags));
+		ath12k_dbg(ar->ab, ATH12K_DBG_WMI, "vdev %d start ml flags 0x%x\n",
+			   arg->vdev_id, ml_params->flags);
 
 		ptr += sizeof(*ml_params);
 
@@ -1203,23 +1188,19 @@ int ath12k_wmi_vdev_start(struct ath12k *ar, struct wmi_vdev_start_req_arg *arg,
 		partner_info = ptr;
 
 		for (i = 0; i < arg->ml.num_partner_links; i++) {
-			struct wmi_ml_partner_info *pinfo = &arg->ml.partner_info[i];
-
 			partner_info->tlv_header =
 				ath12k_wmi_tlv_cmd_hdr(WMI_TAG_MLO_PARTNER_LINK_PARAMS,
 						       sizeof(*partner_info));
-			partner_info->vdev_id = cpu_to_le32(pinfo->vdev_id);
-			partner_info->hw_link_id = cpu_to_le32(pinfo->hw_link_id);
+			partner_info->vdev_id =
+				cpu_to_le32(arg->ml.partner_info[i].vdev_id);
+			partner_info->hw_link_id =
+				cpu_to_le32(arg->ml.partner_info[i].hw_link_id);
 			ether_addr_copy(partner_info->vdev_addr.addr,
-					pinfo->addr);
-			partner_info->flags =
-				cpu_to_le32(ATH12K_WMI_FLAG_MLO_IEEE_LINK_IDX_VALID_PARTNER);
-			partner_info->ieee_link_id = cpu_to_le32(pinfo->ieee_link_id);
+					arg->ml.partner_info[i].addr);
 
-			ath12k_dbg(ar->ab, ATH12K_DBG_WMI, "partner vdev %u hw_link_id %u macaddr %pM link_id %u ml flags 0x%x\n",
-				   pinfo->vdev_id, pinfo->hw_link_id,
-				   pinfo->addr, pinfo->ieee_link_id,
-				   le32_to_cpu(partner_info->flags));
+			ath12k_dbg(ar->ab, ATH12K_DBG_WMI, "partner vdev %d hw_link_id %d macaddr%pM\n",
+				   partner_info->vdev_id, partner_info->hw_link_id,
+				   partner_info->vdev_addr.addr);
 
 			partner_info++;
 		}
@@ -1949,54 +1930,6 @@ int ath12k_wmi_p2p_go_bcn_ie(struct ath12k *ar, u32 vdev_id,
 	return ret;
 }
 
-int ath12k_wmi_vdev_set_ie(struct ath12k *ar, u32 vdev_id, u32 ie_id,
-			   const u8 *ie, size_t ie_len, u32 band)
-{
-	struct ath12k_wmi_pdev *wmi = ar->wmi;
-	struct wmi_vdev_set_ie_cmd *cmd;
-	struct sk_buff *skb;
-	struct wmi_tlv *tlv;
-	size_t aligned_len;
-	int ret, len;
-	void *ptr;
-
-	aligned_len = roundup(ie_len, sizeof(u32));
-	len = sizeof(*cmd) + TLV_HDR_SIZE + aligned_len;
-
-	skb = ath12k_wmi_alloc_skb(wmi->wmi_ab, len);
-	if (!skb)
-		return -ENOMEM;
-
-	ptr = skb->data;
-	cmd = ptr;
-	cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_VDEV_SET_IE_CMD,
-						 sizeof(*cmd));
-	cmd->vdev_id = cpu_to_le32(vdev_id);
-	cmd->ie_id = cpu_to_le32(ie_id);
-	cmd->ie_len = cpu_to_le32(ie_len);
-	cmd->ie_source = cpu_to_le32(WMI_SET_VDEV_IE_SOURCE_HOST);
-	cmd->band = cpu_to_le32(band);
-
-	ath12k_dbg(ar->ab, ATH12K_DBG_WMI,
-		   "WMI set ie vdev_id %u ie_id %u ie_len %zu band %u\n",
-		   vdev_id, ie_id, ie_len, band);
-
-	ptr += sizeof(*cmd);
-	tlv = ptr;
-	tlv->header = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_BYTE, aligned_len);
-	memcpy(tlv->value, ie, ie_len);
-
-	ret = ath12k_wmi_cmd_send(wmi, skb, WMI_VDEV_SET_IE_CMDID);
-	if (ret) {
-		ath12k_warn(ar->ab,
-			    "failed to send WMI_VDEV_SET_IE_CMDID for vdev %u ie %u: %d\n",
-			    vdev_id, ie_id, ret);
-		dev_kfree_skb(skb);
-	}
-
-	return ret;
-}
-
 int ath12k_wmi_bcn_tmpl(struct ath12k_link_vif *arvif,
 			struct ieee80211_mutable_offsets *offs,
 			struct sk_buff *bcn,
@@ -2417,10 +2350,6 @@ int ath12k_wmi_send_peer_assoc_cmd(struct ath12k *ar,
 	ml_params->logical_link_idx = cpu_to_le32(arg->ml.logical_link_idx);
 	ml_params->ml_peer_id = cpu_to_le32(arg->ml.ml_peer_id);
 	ml_params->ieee_link_id = cpu_to_le32(arg->ml.ieee_link_id);
-	ml_params->max_num_simultaneous_links =
-		cpu_to_le32(arg->ml.max_num_simultaneous_links);
-	ml_params->recommended_max_num_simultaneous_links =
-		cpu_to_le32(arg->ml.recommended_max_num_simultaneous_links);
 
 	eml_cap = arg->ml.eml_cap;
 	if (u16_get_bits(eml_cap, IEEE80211_EML_CAP_EMLSR_SUPP)) {
@@ -2644,10 +2573,9 @@ int ath12k_wmi_send_scan_start_cmd(struct ath12k *ar,
 	struct wmi_tlv *tlv;
 	void *ptr;
 	int i, ret, len;
-	__le32 *tmp_ptr;
-	u32 extraie_len_with_pad = 0;
-	struct ath12k_wmi_hint_short_ssid_params *s_ssid = NULL;
-	struct ath12k_wmi_hint_bssid_params *hint_bssid = NULL;
+	u32 *tmp_ptr, extraie_len_with_pad = 0;
+	struct ath12k_wmi_hint_short_ssid_arg *s_ssid = NULL;
+	struct ath12k_wmi_hint_bssid_arg *hint_bssid = NULL;
 
 	len = sizeof(*cmd);
 
@@ -2730,10 +2658,9 @@ int ath12k_wmi_send_scan_start_cmd(struct ath12k *ar,
 	tlv = ptr;
 	tlv->header = ath12k_wmi_tlv_hdr(WMI_TAG_ARRAY_UINT32, len);
 	ptr += TLV_HDR_SIZE;
-	tmp_ptr = (__le32 *)ptr;
+	tmp_ptr = (u32 *)ptr;
 
-	for (i = 0; i < arg->num_chan; i++)
-		tmp_ptr[i] = cpu_to_le32(arg->chan_list[i]);
+	memcpy(tmp_ptr, arg->chan_list, arg->num_chan * 4);
 
 	ptr += len;
 
@@ -2789,10 +2716,8 @@ int ath12k_wmi_send_scan_start_cmd(struct ath12k *ar,
 		ptr += TLV_HDR_SIZE;
 		s_ssid = ptr;
 		for (i = 0; i < arg->num_hint_s_ssid; ++i) {
-			s_ssid->freq_flags =
-				cpu_to_le32(arg->hint_s_ssid[i].freq_flags);
-			s_ssid->short_ssid =
-				cpu_to_le32(arg->hint_s_ssid[i].short_ssid);
+			s_ssid->freq_flags = arg->hint_s_ssid[i].freq_flags;
+			s_ssid->short_ssid = arg->hint_s_ssid[i].short_ssid;
 			s_ssid++;
 		}
 		ptr += len;
@@ -2806,9 +2731,9 @@ int ath12k_wmi_send_scan_start_cmd(struct ath12k *ar,
 		hint_bssid = ptr;
 		for (i = 0; i < arg->num_hint_bssid; ++i) {
 			hint_bssid->freq_flags =
-				cpu_to_le32(arg->hint_bssid[i].freq_flags);
-			ether_addr_copy(&hint_bssid->bssid.addr[0],
-					&arg->hint_bssid[i].bssid.addr[0]);
+				arg->hint_bssid[i].freq_flags;
+			ether_addr_copy(&arg->hint_bssid[i].bssid.addr[0],
+					&hint_bssid->bssid.addr[0]);
 			hint_bssid++;
 		}
 	}
@@ -2942,8 +2867,6 @@ int ath12k_wmi_send_scan_chan_list_cmd(struct ath12k *ar,
 				chan_info->info |= cpu_to_le32(WMI_CHAN_INFO_ALLOW_VHT);
 			else if (channel_arg->allow_ht)
 				chan_info->info |= cpu_to_le32(WMI_CHAN_INFO_ALLOW_HT);
-			if (channel_arg->allow_eht)
-				chan_info->info |= cpu_to_le32(WMI_CHAN_INFO_ALLOW_EHT);
 			if (channel_arg->half_rate)
 				chan_info->info |= cpu_to_le32(WMI_CHAN_INFO_HALF_RATE);
 			if (channel_arg->quarter_rate)
@@ -4706,16 +4629,14 @@ static int ath12k_wmi_mac_phy_caps_parse(struct ath12k_base *soc,
 	if (svc_rdy_ext->n_mac_phy_caps >= svc_rdy_ext->tot_phy_id)
 		return -ENOBUFS;
 
+	len = min_t(u16, len, sizeof(struct ath12k_wmi_mac_phy_caps_params));
 	if (!svc_rdy_ext->n_mac_phy_caps) {
-		svc_rdy_ext->mac_phy_caps =
-			kzalloc_objs(*svc_rdy_ext->mac_phy_caps,
-				     svc_rdy_ext->tot_phy_id,
-				     GFP_ATOMIC);
+		svc_rdy_ext->mac_phy_caps = kzalloc((svc_rdy_ext->tot_phy_id) * len,
+						    GFP_ATOMIC);
 		if (!svc_rdy_ext->mac_phy_caps)
 			return -ENOMEM;
 	}
 
-	len = min_t(u16, len, sizeof(struct ath12k_wmi_mac_phy_caps_params));
 	memcpy(svc_rdy_ext->mac_phy_caps + svc_rdy_ext->n_mac_phy_caps, ptr, len);
 	svc_rdy_ext->n_mac_phy_caps++;
 	return 0;
@@ -4982,7 +4903,6 @@ static int ath12k_wmi_svc_rdy_ext_parse(struct ath12k_base *ab,
 					u16 tag, u16 len,
 					const void *ptr, void *data)
 {
-	struct ath12k_svc_ext_info *svc_ext_info = &ab->wmi_ab.svc_ext_info;
 	struct ath12k_wmi_pdev *wmi_handle = &ab->wmi_ab.wmi[0];
 	struct ath12k_wmi_svc_rdy_ext_parse *svc_rdy_ext = data;
 	int ret;
@@ -5025,22 +4945,6 @@ static int ath12k_wmi_svc_rdy_ext_parse(struct ath12k_base *ab,
 			if (ret) {
 				ath12k_warn(ab, "failed to parse tlv %d\n", ret);
 				return ret;
-			}
-
-			if (svc_rdy_ext->tot_phy_id >
-			    ARRAY_SIZE(svc_ext_info->mac_phy_info)) {
-				ath12k_warn(ab, "too many PHY entries %u (max %zu)\n",
-					    svc_rdy_ext->tot_phy_id,
-					    ARRAY_SIZE(svc_ext_info->mac_phy_info));
-				return -EINVAL;
-			}
-
-			if (svc_rdy_ext->n_mac_phy_caps < svc_rdy_ext->tot_phy_id) {
-				ath12k_warn(ab,
-					    "not enough MAC/PHY caps %u, expected %u\n",
-					    svc_rdy_ext->n_mac_phy_caps,
-					    svc_rdy_ext->tot_phy_id);
-				return -EINVAL;
 			}
 
 			ath12k_wmi_save_all_mac_phy_info(ab, svc_rdy_ext);
@@ -5128,7 +5032,6 @@ static void ath12k_wmi_eht_caps_parse(struct ath12k_pdev *pdev, u32 band,
 				       __le32 cap_info_internal)
 {
 	struct ath12k_band_cap *cap_band = &pdev->cap.band[band];
-	u8 *phy_cap = (u8 *)&cap_band->eht_cap_phy_info[0];
 	u32 support_320mhz;
 	u8 i;
 
@@ -5142,22 +5045,8 @@ static void ath12k_wmi_eht_caps_parse(struct ath12k_pdev *pdev, u32 band,
 	for (i = 0; i < WMI_MAX_EHTCAP_PHY_SIZE; i++)
 		cap_band->eht_cap_phy_info[i] = le32_to_cpu(cap_phy_info[i]);
 
-	if (band == NL80211_BAND_6GHZ) {
+	if (band == NL80211_BAND_6GHZ)
 		cap_band->eht_cap_phy_info[0] |= support_320mhz;
-	} else {
-		/*
-		 * Firmware may report 6 GHz/320 MHz specific capabilities for
-		 * non-6 GHz bands, so explicitly clear them.
-		 */
-		phy_cap[0] &= ~IEEE80211_EHT_PHY_CAP0_320MHZ_IN_6GHZ;
-		phy_cap[1] &= ~IEEE80211_EHT_PHY_CAP1_BEAMFORMEE_SS_320MHZ_MASK;
-		phy_cap[2] &= ~IEEE80211_EHT_PHY_CAP2_SOUNDING_DIM_320MHZ_MASK;
-		phy_cap[3] &= ~IEEE80211_EHT_PHY_CAP3_SOUNDING_DIM_320MHZ_MASK;
-		phy_cap[6] &= ~IEEE80211_EHT_PHY_CAP6_MCS15_SUPP_320MHZ;
-		phy_cap[6] &= ~IEEE80211_EHT_PHY_CAP6_EHT_DUP_6GHZ_SUPP;
-		phy_cap[7] &= ~IEEE80211_EHT_PHY_CAP7_NON_OFDMA_UL_MU_MIMO_320MHZ;
-		phy_cap[7] &= ~IEEE80211_EHT_PHY_CAP7_MU_BEAMFORMER_320MHZ;
-	}
 
 	cap_band->eht_mcs_20_only = le32_to_cpu(supp_mcs[0]);
 	cap_band->eht_mcs_80 = le32_to_cpu(supp_mcs[1]);
@@ -5173,74 +5062,6 @@ static void ath12k_wmi_eht_caps_parse(struct ath12k_pdev *pdev, u32 band,
 			le32_to_cpu(ppet->ppet16_ppet8_ru3_ru0[i]);
 
 	cap_band->eht_cap_info_internal = le32_to_cpu(cap_info_internal);
-}
-
-static u8 ath12k_wmi_get_max_simul_links_by_num_radios(struct ath12k_base *ab)
-{
-	struct ath12k_hw_group *ag = ath12k_ab_to_ag(ab);
-	u8 max_simul_links = 0;
-	int i;
-
-	/*
-	 * On infrastructure-focused chipsets, firmware may report max
-	 * simultaneous links independent of active radio combination.
-	 * Derive the encoded value from the number of available radios.
-	 */
-	if (ag->mlo_capable) {
-		for (i = 0; i < ag->num_devices; i++) {
-			struct ath12k_base *partner_ab = ath12k_ag_to_ab(ag, i);
-
-			if (!partner_ab)
-				continue;
-
-			max_simul_links += partner_ab->qmi.num_radios;
-		}
-	} else {
-		max_simul_links = ab->num_radios;
-	}
-
-	if (!max_simul_links)
-		return 0;
-
-	return min_t(u8, max_simul_links - 1,
-		     FIELD_MAX(IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS));
-}
-
-static u8 ath12k_wmi_get_max_simul_links_from_fw(struct ath12k_base *ab, u32 mld_cap)
-{
-	struct ath12k_hw_group *ag = ath12k_ab_to_ag(ab);
-	u8 max_simul_links;
-
-	max_simul_links = u32_get_bits(mld_cap,
-				       IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS);
-	if (max_simul_links)
-		return max_simul_links - 1;
-
-	if (ag->mlo_capable)
-		ath12k_warn(ab,
-			    "firmware reported invalid max simul links value 0 in mld_cap 0x%x\n",
-			    mld_cap);
-	return 0;
-}
-
-static u32
-ath12k_wmi_get_spec_encoded_mld_cap(struct ath12k_base *ab,
-				    const struct ath12k_wmi_caps_ext_params *caps)
-{
-	u32 mld_cap = le32_to_cpu(caps->mld_capability);
-	u8 max_simul_links;
-
-	/*
-	 * Firmware reports Max Number Of Simultaneous Links as raw N while
-	 * IEEE 802.11be MLD Capabilities and Operations encodes it as N-1.
-	 */
-	if (ab->hw_params->mlo_max_simul_links_by_num_radios)
-		max_simul_links = ath12k_wmi_get_max_simul_links_by_num_radios(ab);
-	else
-		max_simul_links = ath12k_wmi_get_max_simul_links_from_fw(ab, mld_cap);
-
-	return u32_replace_bits(mld_cap, max_simul_links,
-				IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS);
 }
 
 static int
@@ -5294,7 +5115,7 @@ ath12k_wmi_tlv_mac_phy_caps_ext_parse(struct ath12k_base *ab,
 	}
 
 	pdev->cap.eml_cap = le32_to_cpu(caps->eml_capability);
-	pdev->cap.mld_cap = ath12k_wmi_get_spec_encoded_mld_cap(ab, caps);
+	pdev->cap.mld_cap = le32_to_cpu(caps->mld_capability);
 
 	return 0;
 }
@@ -6798,12 +6619,16 @@ static int ath12k_pull_roam_ev(struct ath12k_base *ab, struct sk_buff *skb,
 	return 0;
 }
 
-static int freq_to_idx(struct ieee80211_hw *hw, int freq)
+static int freq_to_idx(struct ath12k *ar, int freq)
 {
 	struct ieee80211_supported_band *sband;
+	struct ieee80211_hw *hw = ath12k_ar_to_hw(ar);
 	int band, ch, idx = 0;
 
 	for (band = NL80211_BAND_2GHZ; band < NUM_NL80211_BANDS; band++) {
+		if (!ar->mac.sbands[band].channels)
+			continue;
+
 		sband = hw->wiphy->bands[band];
 		if (!sband)
 			continue;
@@ -7056,14 +6881,6 @@ static int ath12k_reg_chan_list_event(struct ath12k_base *ab, struct sk_buff *sk
 		goto mem_free;
 	}
 
-	/*
-	 * Set the valid pdev_idx before validating so that, even when the
-	 * event is dropped or falls back, the completion the caller in
-	 * ath12k_mac_hw_register() may be waiting on is still signalled at
-	 * the end and it does not time out.
-	 */
-	pdev_idx = reg_info->phy_id;
-
 	ret = ath12k_reg_validate_reg_info(ab, reg_info);
 	if (ret == ATH12K_REG_STATUS_FALLBACK) {
 		ath12k_warn(ab, "failed to validate reg info %d\n", ret);
@@ -7080,6 +6897,7 @@ static int ath12k_reg_chan_list_event(struct ath12k_base *ab, struct sk_buff *sk
 	}
 
 	/* free old reg_info if it exist */
+	pdev_idx = reg_info->phy_id;
 	if (ab->reg_info[pdev_idx]) {
 		ath12k_reg_reset_reg_info(ab->reg_info[pdev_idx]);
 		kfree(ab->reg_info[pdev_idx]);
@@ -7118,7 +6936,7 @@ fallback:
 
 out:
 	/* In some error cases, even a valid pdev_idx might not be available */
-	if (pdev_idx < ab->num_radios)
+	if (pdev_idx != 255)
 		ar = ab->pdevs[pdev_idx].ar;
 
 	/* During the boot-time update, 'ar' might not be allocated,
@@ -7196,29 +7014,25 @@ static void ath12k_peer_delete_resp_event(struct ath12k_base *ab, struct sk_buff
 {
 	struct wmi_peer_delete_resp_event peer_del_resp;
 	struct ath12k *ar;
-	u32 vdev_id;
 
 	if (ath12k_pull_peer_del_resp_ev(ab, skb, &peer_del_resp) != 0) {
-		ath12k_warn(ab, "failed to extract peer delete resp\n");
+		ath12k_warn(ab, "failed to extract peer delete resp");
 		return;
 	}
 
-	vdev_id = le32_to_cpu(peer_del_resp.vdev_id);
-
 	rcu_read_lock();
-	ar = ath12k_mac_get_ar_by_vdev_id(ab, vdev_id);
+	ar = ath12k_mac_get_ar_by_vdev_id(ab, le32_to_cpu(peer_del_resp.vdev_id));
 	if (!ar) {
-		ath12k_warn(ab, "invalid vdev id in peer delete resp ev %d\n",
-			    vdev_id);
+		ath12k_warn(ab, "invalid vdev id in peer delete resp ev %d",
+			    peer_del_resp.vdev_id);
 		rcu_read_unlock();
 		return;
 	}
 
-	ath12k_peer_delete_resp_signal(ar, vdev_id,
-				       peer_del_resp.peer_macaddr.addr);
+	complete(&ar->peer_delete_done);
 	rcu_read_unlock();
 	ath12k_dbg(ab, ATH12K_DBG_WMI, "peer delete resp for vdev id %d addr %pM\n",
-		   vdev_id, peer_del_resp.peer_macaddr.addr);
+		   peer_del_resp.vdev_id, peer_del_resp.peer_macaddr.addr);
 }
 
 static void ath12k_vdev_delete_resp_event(struct ath12k_base *ab,
@@ -7720,7 +7534,6 @@ static void ath12k_chan_info_event(struct ath12k_base *ab, struct sk_buff *skb)
 {
 	struct wmi_chan_info_event ch_info_ev = {};
 	struct ath12k *ar;
-	struct ath12k_hw *ah;
 	struct survey_info *survey;
 	int idx;
 	/* HW channel counters frequency value in hertz */
@@ -7752,7 +7565,6 @@ static void ath12k_chan_info_event(struct ath12k_base *ab, struct sk_buff *skb)
 		return;
 	}
 	spin_lock_bh(&ar->data_lock);
-	ah = ath12k_ar_to_ah(ar);
 
 	switch (ar->scan.state) {
 	case ATH12K_SCAN_IDLE:
@@ -7764,8 +7576,8 @@ static void ath12k_chan_info_event(struct ath12k_base *ab, struct sk_buff *skb)
 		break;
 	}
 
-	idx = freq_to_idx(ath12k_ar_to_hw(ar), le32_to_cpu(ch_info_ev.freq));
-	if (idx >= ARRAY_SIZE(ah->survey)) {
+	idx = freq_to_idx(ar, le32_to_cpu(ch_info_ev.freq));
+	if (idx >= ARRAY_SIZE(ar->survey)) {
 		ath12k_warn(ab, "chan info: invalid frequency %d (idx %d out of bounds)\n",
 			    ch_info_ev.freq, idx);
 		goto exit;
@@ -7778,20 +7590,14 @@ static void ath12k_chan_info_event(struct ath12k_base *ab, struct sk_buff *skb)
 		cc_freq_hz = (le32_to_cpu(ch_info_ev.mac_clk_mhz) * 1000);
 
 	if (ch_info_ev.cmd_flags == WMI_CHAN_INFO_START_RESP) {
-		scoped_guard(spinlock_bh, &ah->survey_lock) {
-			survey = &ah->survey[idx];
-			memset(survey, 0, sizeof(*survey));
-			survey->noise = le32_to_cpu(ch_info_ev.noise_floor);
-			survey->time =
-				div_u64(le32_to_cpu(ch_info_ev.cycle_count),
-					cc_freq_hz);
-			survey->time_busy =
-				div_u64(le32_to_cpu(ch_info_ev.rx_clear_count),
-					cc_freq_hz);
-			survey->filled = SURVEY_INFO_NOISE_DBM |
-					 SURVEY_INFO_TIME |
-					 SURVEY_INFO_TIME_BUSY;
-		}
+		survey = &ar->survey[idx];
+		memset(survey, 0, sizeof(*survey));
+		survey->noise = le32_to_cpu(ch_info_ev.noise_floor);
+		survey->filled = SURVEY_INFO_NOISE_DBM | SURVEY_INFO_TIME |
+				 SURVEY_INFO_TIME_BUSY;
+		survey->time = div_u64(le32_to_cpu(ch_info_ev.cycle_count), cc_freq_hz);
+		survey->time_busy = div_u64(le32_to_cpu(ch_info_ev.rx_clear_count),
+					    cc_freq_hz);
 	}
 exit:
 	spin_unlock_bh(&ar->data_lock);
@@ -7804,7 +7610,6 @@ ath12k_pdev_bss_chan_info_event(struct ath12k_base *ab, struct sk_buff *skb)
 	struct wmi_pdev_bss_chan_info_event bss_ch_info_ev = {};
 	struct survey_info *survey;
 	struct ath12k *ar;
-	struct ath12k_hw *ah;
 	u32 cc_freq_hz = ab->cc_freq_hz;
 	u64 busy, total, tx, rx, rx_bss;
 	int idx;
@@ -7845,31 +7650,28 @@ ath12k_pdev_bss_chan_info_event(struct ath12k_base *ab, struct sk_buff *skb)
 		return;
 	}
 
-	ah = ath12k_ar_to_ah(ar);
-
-	idx = freq_to_idx(ath12k_ar_to_hw(ar), le32_to_cpu(bss_ch_info_ev.freq));
-	if (idx >= ARRAY_SIZE(ah->survey)) {
+	spin_lock_bh(&ar->data_lock);
+	idx = freq_to_idx(ar, le32_to_cpu(bss_ch_info_ev.freq));
+	if (idx >= ARRAY_SIZE(ar->survey)) {
 		ath12k_warn(ab, "bss chan info: invalid frequency %d (idx %d out of bounds)\n",
 			    bss_ch_info_ev.freq, idx);
 		goto exit;
 	}
 
-	scoped_guard(spinlock_bh, &ah->survey_lock) {
-		survey = &ah->survey[idx];
+	survey = &ar->survey[idx];
 
-		survey->noise = le32_to_cpu(bss_ch_info_ev.noise_floor);
-		survey->time = div_u64(total, cc_freq_hz);
-		survey->time_busy = div_u64(busy, cc_freq_hz);
-		survey->time_rx = div_u64(rx_bss, cc_freq_hz);
-		survey->time_tx = div_u64(tx, cc_freq_hz);
-		survey->filled |= (SURVEY_INFO_NOISE_DBM |
-				   SURVEY_INFO_TIME |
-				   SURVEY_INFO_TIME_BUSY |
-				   SURVEY_INFO_TIME_RX |
-				   SURVEY_INFO_TIME_TX);
-	}
-
+	survey->noise     = le32_to_cpu(bss_ch_info_ev.noise_floor);
+	survey->time      = div_u64(total, cc_freq_hz);
+	survey->time_busy = div_u64(busy, cc_freq_hz);
+	survey->time_rx   = div_u64(rx_bss, cc_freq_hz);
+	survey->time_tx   = div_u64(tx, cc_freq_hz);
+	survey->filled   |= (SURVEY_INFO_NOISE_DBM |
+			     SURVEY_INFO_TIME |
+			     SURVEY_INFO_TIME_BUSY |
+			     SURVEY_INFO_TIME_RX |
+			     SURVEY_INFO_TIME_TX);
 exit:
+	spin_unlock_bh(&ar->data_lock);
 	complete(&ar->bss_survey_done);
 
 	rcu_read_unlock();
@@ -8816,18 +8618,11 @@ ath12k_wmi_process_csa_switch_count_event(struct ath12k_base *ab,
 					  const u32 *vdev_ids)
 {
 	u32 current_switch_count = le32_to_cpu(ev->current_switch_count);
-	u32 vdev_ids_len = ath12k_wmi_tlv_data_len(vdev_ids);
 	u32 num_vdevs = le32_to_cpu(ev->num_vdevs);
 	struct ieee80211_bss_conf *conf;
 	struct ath12k_link_vif *arvif;
 	struct ath12k_vif *ahvif;
 	int i;
-
-	if (num_vdevs > vdev_ids_len / sizeof(*vdev_ids)) {
-		ath12k_warn(ab, "csa switch count num_vdevs %u exceeds tlv array length %u\n",
-			    num_vdevs, vdev_ids_len);
-		return;
-	}
 
 	rcu_read_lock();
 	for (i = 0; i < num_vdevs; i++) {
@@ -9351,42 +9146,6 @@ static void ath12k_wmi_gtk_offload_status_event(struct ath12k_base *ab,
 	kfree(tb);
 }
 
-static void ath12k_wmi_event_mlo_link_set_active(struct ath12k_base *ab,
-						 struct sk_buff *skb)
-{
-	const struct wmi_mlo_link_set_active_resp_event *ev;
-	struct ath12k_mlo_link_set_active_req *req;
-	u32 status, use_ieee;
-
-	const void **tb __free(kfree) = ath12k_wmi_tlv_parse_alloc(ab, skb, GFP_KERNEL);
-	if (IS_ERR(tb)) {
-		ath12k_warn(ab, "failed to parse mlo link set active resp %ld\n",
-			    PTR_ERR(tb));
-		return;
-	}
-
-	ev = tb[WMI_TAG_MLO_LINK_SET_ACTIVE_RESP_EVENT];
-	if (!ev) {
-		ath12k_warn(ab, "mlo link set active resp event tag not found\n");
-		return;
-	}
-
-	status = le32_to_cpu(ev->status);
-	use_ieee = le32_to_cpu(ev->use_ieee_link_id_bitmap);
-
-	ath12k_dbg(ab, ATH12K_DBG_WMI,
-		   "mlo link set active resp status %u use_ieee 0x%x\n",
-		   status, use_ieee);
-
-	rcu_read_lock();
-	req = rcu_dereference(ab->mlo_link_set_active_req);
-	if (req) {
-		req->status = status;
-		complete(&req->done);
-	}
-	rcu_read_unlock();
-}
-
 static void ath12k_wmi_event_mlo_setup_complete(struct ath12k_base *ab,
 						struct sk_buff *skb)
 {
@@ -9742,7 +9501,6 @@ static void ath12k_wmi_process_tpc_stats(struct ath12k_base *ab,
 	void *ptr = skb->data;
 	struct ath12k *ar;
 	u16 tlv_tag;
-	u16 tlv_len;
 	u32 event_count;
 	int ret;
 
@@ -9758,17 +9516,10 @@ static void ath12k_wmi_process_tpc_stats(struct ath12k_base *ab,
 
 	tlv = (struct wmi_tlv *)ptr;
 	tlv_tag = le32_get_bits(tlv->header, WMI_TLV_TAG);
-	tlv_len = le32_get_bits(tlv->header, WMI_TLV_LEN);
 	ptr += sizeof(*tlv);
 
 	if (tlv_tag != WMI_TAG_HALPHY_CTRL_PATH_EVENT_FIXED_PARAM) {
 		ath12k_warn(ab, "TPC stats without fixed param tlv at start\n");
-		return;
-	}
-
-	if (tlv_len < sizeof(*fixed_param)) {
-		ath12k_warn(ab, "TPC stats fixed param tlv len %u too short\n",
-			    tlv_len);
 		return;
 	}
 
@@ -10078,11 +9829,11 @@ static void ath12k_wmi_op_rx(struct ath12k_base *ab, struct sk_buff *skb)
 	struct wmi_cmd_hdr *cmd_hdr;
 	enum wmi_tlv_event_id id;
 
-	cmd_hdr = skb_pull_data(skb, sizeof(*cmd_hdr));
-	if (!cmd_hdr)
-		goto out;
-
+	cmd_hdr = (struct wmi_cmd_hdr *)skb->data;
 	id = le32_get_bits(cmd_hdr->cmd_id, WMI_CMD_HDR_CMD_ID);
+
+	if (!skb_pull(skb, sizeof(struct wmi_cmd_hdr)))
+		goto out;
 
 	switch (id) {
 		/* Process all the WMI events here */
@@ -10191,9 +9942,6 @@ static void ath12k_wmi_op_rx(struct ath12k_base *ab, struct sk_buff *skb)
 		break;
 	case WMI_GTK_OFFLOAD_STATUS_EVENTID:
 		ath12k_wmi_gtk_offload_status_event(ab, skb);
-		break;
-	case WMI_MLO_LINK_SET_ACTIVE_RESP_EVENTID:
-		ath12k_wmi_event_mlo_link_set_active(ab, skb);
 		break;
 	case WMI_MLO_SETUP_COMPLETE_EVENTID:
 		ath12k_wmi_event_mlo_setup_complete(ab, skb);
@@ -11383,7 +11131,6 @@ int ath12k_wmi_send_mlo_link_set_active_cmd(struct ath12k_base *ab,
 						 sizeof(*cmd));
 	cmd->force_mode = cpu_to_le32(arg->force_mode);
 	cmd->reason = cpu_to_le32(arg->reason);
-	ether_addr_copy(cmd->ap_mld_mac_addr.addr, arg->force_cmd.ap_mld_mac_addr);
 	ath12k_dbg(ab, ATH12K_DBG_WMI,
 		   "mode %d reason %d num_link_num_param %d num_vdev_bitmap %d inactive %d num_disallow_mode_comb %d",
 		   arg->force_mode, arg->reason, num_link_num_param,
@@ -11396,16 +11143,10 @@ int ath12k_wmi_send_mlo_link_set_active_cmd(struct ath12k_base *ab,
 					 sizeof(*link_num_param) * num_link_num_param);
 	buf_ptr += TLV_HDR_SIZE;
 
-	cmd->ctrl_flags =
-		le32_encode_bits(arg->ctrl_flags.overwrite_force_active_bitmap ? 1 : 0,
-				 CTRL_F_OVERWRITE_FORCE_ACTIVE_BITMAP) |
-		le32_encode_bits(arg->ctrl_flags.overwrite_force_inactive_bitmap ? 1 : 0,
-				 CTRL_F_OVERWRITE_FORCE_INACTIVE_BITMAP);
-
 	if (num_link_num_param) {
-		cmd->ctrl_flags |=
+		cmd->ctrl_flags =
 			le32_encode_bits(arg->ctrl_flags.dync_force_link_num ? 1 : 0,
-					 CTRL_F_DYNC_FORCE_LINK_NUM);
+					 CRTL_F_DYNC_FORCE_LINK_NUM);
 
 		link_num_param = buf_ptr;
 		for (i = 0; i < num_link_num_param; i++) {

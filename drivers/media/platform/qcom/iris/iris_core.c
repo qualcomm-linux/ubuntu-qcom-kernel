@@ -12,25 +12,19 @@
 
 void iris_core_deinit(struct iris_core *core)
 {
-	int ret;
-
-	ret = pm_runtime_resume_and_get(core->dev);
+	pm_runtime_resume_and_get(core->dev);
 
 	mutex_lock(&core->lock);
 	if (core->state != IRIS_CORE_DEINIT) {
 		iris_fw_unload(core);
-
-		if (!ret)
-			iris_vpu_power_off(core);
-
+		iris_vpu_power_off(core);
 		iris_fw_deinit(core);
 		iris_hfi_queues_deinit(core);
 		core->state = IRIS_CORE_DEINIT;
 	}
 	mutex_unlock(&core->lock);
 
-	if (!ret)
-		pm_runtime_put_sync(core->dev);
+	pm_runtime_put_sync(core->dev);
 }
 
 static int iris_wait_for_system_response(struct iris_core *core)
@@ -41,7 +35,7 @@ static int iris_wait_for_system_response(struct iris_core *core)
 		return -EIO;
 
 	ret = wait_for_completion_timeout(&core->core_init_done,
-					  msecs_to_jiffies(READ_ONCE(core->hw_response_timeout)));
+					  msecs_to_jiffies(HW_RESPONSE_TIMEOUT_VALUE));
 	if (!ret) {
 		core->state = IRIS_CORE_ERROR;
 		return -ETIMEDOUT;

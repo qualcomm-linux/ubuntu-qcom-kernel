@@ -1862,12 +1862,12 @@ static ssize_t amdgpu_set_smartshift_bias(struct device *dev,
 {
 	struct drm_device *ddev = dev_get_drvdata(dev);
 	struct amdgpu_device *adev = drm_to_adev(ddev);
-	int r;
+	int r = 0;
 	int bias = 0;
 
 	r = kstrtoint(buf, 10, &bias);
 	if (r)
-		return r;
+		goto out;
 
 	r = amdgpu_pm_get_access(adev);
 	if (r < 0)
@@ -1879,12 +1879,14 @@ static ssize_t amdgpu_set_smartshift_bias(struct device *dev,
 		bias = AMDGPU_SMARTSHIFT_MIN_BIAS;
 
 	amdgpu_smartshift_bias = bias;
+	r = count;
 
 	/* TODO: update bias level with SMU message */
 
+out:
 	amdgpu_pm_put_access(adev);
 
-	return count;
+	return r;
 }
 
 static int ss_power_attr_update(struct amdgpu_device *adev, struct amdgpu_device_attr *attr,

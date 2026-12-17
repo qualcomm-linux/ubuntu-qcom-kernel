@@ -302,8 +302,6 @@ struct ublk_device {
 #define UB_STATE_OPEN		0
 #define UB_STATE_USED		1
 #define UB_STATE_DELETED	2
-/* STOP_DEV canceled the server's commands, until its release */
-#define UB_STATE_STOPPING	3
 	unsigned long		state;
 	int			ub_number;
 
@@ -317,13 +315,6 @@ struct ublk_device {
 	u32			nr_queue_ready;
 	bool 			unprivileged_daemons;
 	struct mutex cancel_mutex;
-	/* the open /dev/ublkcN, protected by cancel_mutex */
-	struct file *ch_file;
-	/*
-	 * A cancel started in this FETCH round. Set by ublk_set_canceling(),
-	 * cleared only by ublk_reset_ch_dev() when a new round starts. While
-	 * it is set, no queue clears its ->canceling.
-	 */
 	bool canceling;
 	pid_t 	ublksrv_tgid;
 	struct delayed_work	exit_work;
@@ -723,8 +714,6 @@ ublk_batch_alloc_fcmd(struct io_uring_cmd *cmd)
 	if (fcmd) {
 		fcmd->cmd = cmd;
 		fcmd->buf_group = READ_ONCE(cmd->sqe->buf_index);
-		/* a cancel may look at it before it is linked */
-		INIT_LIST_HEAD(&fcmd->node);
 	}
 	return fcmd;
 }
@@ -881,7 +870,7 @@ static int ublk_validate_params(const struct ublk_device *ub)
 		if (p->max_sectors < PAGE_SECTORS)
 			return -EINVAL;
 
-		if (ublk_dev_is_zoned(ub) && !is_power_of_2(p->chunk_sectors))
+		if (ublk_dev_is_zoned(ub) && !p->chunk_sectors)
 			return -EINVAL;
 	} else
 		return -EINVAL;
@@ -1383,10 +1372,7 @@ static unsigned int ublk_map_io(const struct ublk_queue *ubq,
 		struct iov_iter iter;
 		const int dir = ITER_DEST;
 
-		if (import_ubuf(dir, u64_to_user_ptr(io->buf.addr), rq_bytes,
-				&iter) < 0)
-			return 0;
-
+		import_ubuf(dir, u64_to_user_ptr(io->buf.addr), rq_bytes, &iter);
 		return ublk_copy_user_pages(req, 0, &iter, dir);
 	}
 	return rq_bytes;
@@ -1407,10 +1393,7 @@ static unsigned int ublk_unmap_io(bool need_map,
 
 		WARN_ON_ONCE(io->res > rq_bytes);
 
-		if (import_ubuf(dir, u64_to_user_ptr(io->buf.addr), io->res,
-				&iter) < 0)
-			return 0;
-
+		import_ubuf(dir, u64_to_user_ptr(io->buf.addr), io->res, &iter);
 		return ublk_copy_user_pages(req, 0, &iter, dir);
 	}
 	return rq_bytes;
@@ -1532,14 +1515,8 @@ static inline void __ublk_complete_rq(struct request *req, struct ublk_io *io,
 	 *
 	 * Re-read simply for this unlikely case.
 	 */
-	if (unlikely(unmapped_bytes < io->res)) {
-		if (unlikely(!unmapped_bytes)) {
-			res = BLK_STS_IOERR;
-			goto exit;
-		}
-
+	if (unlikely(unmapped_bytes < io->res))
 		io->res = unmapped_bytes;
-	}
 
 	/*
 	 * Run bio->bi_end_io() with softirqs disabled. If the final fput
@@ -2340,9 +2317,6 @@ static int ublk_ch_open(struct inode *inode, struct file *filp)
 		return -EBUSY;
 	filp->private_data = ub;
 	ub->ublksrv_tgid = current->tgid;
-	mutex_lock(&ub->cancel_mutex);
-	ub->ch_file = filp;
-	mutex_unlock(&ub->cancel_mutex);
 	return 0;
 }
 
@@ -2350,26 +2324,14 @@ static void ublk_reset_ch_dev(struct ublk_device *ub)
 {
 	int i;
 
-	for (i = 0; i < ub->dev_info.nr_hw_queues; i++) {
-		struct ublk_queue *ubq = ublk_get_queue(ub, i);
-
-		/* Sync with ublk_cancel_cmd() */
-		spin_lock(&ubq->cancel_lock);
-		ublk_queue_reinit(ub, ubq);
-		spin_unlock(&ubq->cancel_lock);
-	}
-
-	/* a new FETCH round starts, the queues stay canceling until ready */
-	mutex_lock(&ub->cancel_mutex);
-	ub->canceling = false;
-	mutex_unlock(&ub->cancel_mutex);
+	for (i = 0; i < ub->dev_info.nr_hw_queues; i++)
+		ublk_queue_reinit(ub, ublk_get_queue(ub, i));
 
 	/* set to NULL, otherwise new tasks cannot mmap io_cmd_buf */
 	ub->mm = NULL;
 	ub->nr_queue_ready = 0;
 	ub->unprivileged_daemons = false;
 	ub->ublksrv_tgid = -1;
-	clear_bit(UB_STATE_STOPPING, &ub->state);
 }
 
 static struct gendisk *ublk_get_disk(struct ublk_device *ub)
@@ -2489,15 +2451,12 @@ static void ublk_ch_release_work_fn(struct work_struct *work)
 	}
 
 	/*
-	 * No disk: the device isn't live, or it has been removed already.
-	 * There are no requests to abort, but the round still has to be
-	 * reset, so that a new server can fetch and start the device.
+	 * disk isn't attached yet, either device isn't live, or it has
+	 * been removed already, so we needn't to do anything
 	 */
 	disk = ublk_get_disk(ub);
-	if (!disk) {
-		mutex_lock(&ub->mutex);
-		goto reset;
-	}
+	if (!disk)
+		goto out;
 
 	/*
 	 * All uring_cmd are done now, so abort any request outstanding to
@@ -2529,7 +2488,7 @@ static void ublk_ch_release_work_fn(struct work_struct *work)
 
 	/* double check after grabbing lock */
 	if (!ub->ub_disk)
-		goto reset;
+		goto unlock;
 
 	/*
 	 * Transition the device to the nosrv state. What exactly this
@@ -2555,36 +2514,29 @@ static void ublk_ch_release_work_fn(struct work_struct *work)
 				WRITE_ONCE(ublk_get_queue(ub, i)->fail_io, true);
 		}
 	}
-reset:
-	/*
-	 * All uring_cmd has been done now, reset device & ubq. Under
-	 * ub->mutex, so START_DEV sees the round either ready or reset.
-	 */
-	ublk_reset_ch_dev(ub);
+unlock:
 	mutex_unlock(&ub->mutex);
 	ublk_put_disk(disk);
+
+	/* all uring_cmd has been done now, reset device & ubq */
+	ublk_reset_ch_dev(ub);
+out:
 	clear_bit(UB_STATE_OPEN, &ub->state);
 
 	/* put the reference grabbed in ublk_ch_release() */
 	ublk_put_device(ub);
-	module_put(THIS_MODULE);
 }
 
 static int ublk_ch_release(struct inode *inode, struct file *filp)
 {
 	struct ublk_device *ub = filp->private_data;
 
-	mutex_lock(&ub->cancel_mutex);
-	ub->ch_file = NULL;
-	mutex_unlock(&ub->cancel_mutex);
 	/*
 	 * Grab ublk device reference, so it won't be gone until we are
 	 * really released from work function.
 	 */
 	ublk_get_device(ub);
 
-	/* Keep the worker's callback and final device release code resident. */
-	__module_get(THIS_MODULE);
 	INIT_DELAYED_WORK(&ub->exit_work, ublk_ch_release_work_fn);
 	schedule_delayed_work(&ub->exit_work, 0);
 	return 0;
@@ -2720,7 +2672,6 @@ static void ublk_cancel_cmd(struct ublk_queue *ubq, unsigned tag,
 {
 	struct ublk_io *io = &ubq->ios[tag];
 	struct ublk_device *ub = ubq->dev;
-	struct io_uring_cmd *cmd = NULL;
 	struct request *req;
 	bool done;
 
@@ -2743,16 +2694,12 @@ static void ublk_cancel_cmd(struct ublk_queue *ubq, unsigned tag,
 
 	spin_lock(&ubq->cancel_lock);
 	done = !!(io->flags & UBLK_IO_FLAG_CANCELED);
-	if (!done) {
+	if (!done)
 		io->flags |= UBLK_IO_FLAG_CANCELED;
-		/* dependency ordered against smp_wmb() in ublk_prep_cancel() */
-		cmd = READ_ONCE(io->cmd);
-		io->cmd = NULL;
-	}
 	spin_unlock(&ubq->cancel_lock);
 
-	if (!done && cmd)
-		io_uring_cmd_done(cmd, UBLK_IO_RES_ABORT, issue_flags);
+	if (!done)
+		io_uring_cmd_done(io->cmd, UBLK_IO_RES_ABORT, issue_flags);
 }
 
 /*
@@ -2962,54 +2909,13 @@ static void ublk_stop_dev_unlocked(struct ublk_device *ub)
 	put_disk(disk);
 }
 
-static struct file *ublk_get_ch_file(struct ublk_device *ub)
-{
-	struct file *file;
-
-	mutex_lock(&ub->cancel_mutex);
-	file = ub->ch_file;
-	if (file && !file_ref_get(&file->f_ref))
-		file = NULL;
-	mutex_unlock(&ub->cancel_mutex);
-	return file;
-}
-
 static void ublk_stop_dev(struct ublk_device *ub)
 {
-	struct file *file;
-
-	/*
-	 * FETCH, PREP and START_DEV take ub->mutex. If a server has
-	 * /dev/ublkcN open, set STOPPING, which turns it away, and hold a
-	 * reference on the file: the server's release, whose reset clears
-	 * STOPPING and lets a new server attach, can't run before we drop it.
-	 * So the cancel can run after the unlock and only meets this server's
-	 * commands; it has to: io_uring_cmd_done() may take uring_lock, under
-	 * which FETCH takes ub->mutex.
-	 */
 	mutex_lock(&ub->mutex);
 	ublk_stop_dev_unlocked(ub);
-	cancel_work_sync(&ub->partition_scan_work);
-	file = ublk_get_ch_file(ub);
-	if (file) {
-		/*
-		 * The server has to close /dev/ublkcN before this device can
-		 * be started again: the reset in its release clears STOPPING.
-		 */
-		set_bit(UB_STATE_STOPPING, &ub->state);
-		/* for wake_up_var() below, see wake_up_bit() */
-		smp_mb__after_atomic();
-	}
 	mutex_unlock(&ub->mutex);
-
-	/* no server: nothing to cancel */
-	if (!file)
-		return;
-
-	/* wake a START_DEV waiting for the device to get ready */
-	wake_up_var(&ub->nr_queue_ready);
+	cancel_work_sync(&ub->partition_scan_work);
 	ublk_cancel_dev(ub);
-	__fput_sync(file);
 }
 
 static void ublk_reset_io_flags(struct ublk_queue *ubq, struct ublk_io *io)
@@ -3021,21 +2927,12 @@ static void ublk_reset_io_flags(struct ublk_queue *ubq, struct ublk_io *io)
 }
 
 /* reset per-queue io flags */
-static void ublk_queue_reset_io_flags(struct ublk_device *ub,
-				      struct ublk_queue *ubq)
+static void ublk_queue_reset_io_flags(struct ublk_queue *ubq)
 {
-	/*
-	 * A cancel in this FETCH round took a command which still counts as
-	 * ready, so the queue has to stay canceling. ub->canceling is set
-	 * under cancel_mutex before any command is taken: either we see it
-	 * here, or the cancel marks this queue again later.
-	 */
-	mutex_lock(&ub->cancel_mutex);
-	if (!ub->canceling)
-		ubq->canceling = false;
-	mutex_unlock(&ub->cancel_mutex);
+	spin_lock(&ubq->cancel_lock);
+	ubq->canceling = false;
+	spin_unlock(&ubq->cancel_lock);
 	ubq->fail_io = false;
-	ubq->force_abort = false;
 }
 
 /* device can only be started after all IOs are ready */
@@ -3056,17 +2953,24 @@ static void ublk_mark_io_ready(struct ublk_device *ub, u16 q_id,
 		ub->nr_queue_ready++;
 
 		/*
-		 * Reset queue flags as soon as this queue is ready. Unless
-		 * this round saw a cancel, this clears the canceling flag,
-		 * allowing batch FETCH commands to succeed during recovery
-		 * without waiting for all queues.
+		 * Reset queue flags as soon as this queue is ready.
+		 * This clears the canceling flag, allowing batch FETCH commands
+		 * to succeed during recovery without waiting for all queues.
 		 */
-		ublk_queue_reset_io_flags(ub, ubq);
+		ublk_queue_reset_io_flags(ubq);
 	}
 
-	/* All queues ready - wake ublk_dev_ready() waiters */
-	if (ublk_dev_ready(ub))
+	/* Check if all queues are ready */
+	if (ublk_dev_ready(ub)) {
+		/*
+		 * All queues ready - clear device-level canceling flag
+		 * and wake ublk_dev_ready() waiters.
+		 */
+		mutex_lock(&ub->cancel_mutex);
+		ub->canceling = false;
+		mutex_unlock(&ub->cancel_mutex);
 		wake_up_var(&ub->nr_queue_ready);
+	}
 }
 
 static inline int ublk_check_cmd_op(u32 cmd_op)
@@ -3082,19 +2986,18 @@ static inline int ublk_check_cmd_op(u32 cmd_op)
 	return 0;
 }
 
-/* Must run before ublk_fill_io_cmd() / __ublk_fetch(). */
-static inline int ublk_validate_io_buf(const struct ublk_device *ub,
-				       struct io_uring_cmd *cmd,
-				       struct ublk_auto_buf_reg *buf)
+static inline int ublk_set_auto_buf_reg(struct ublk_io *io, struct io_uring_cmd *cmd)
 {
-	if (!ublk_dev_support_auto_buf_reg(ub))
-		return 0;
+	struct ublk_auto_buf_reg buf;
 
-	*buf = ublk_sqe_addr_to_auto_buf_reg(READ_ONCE(cmd->sqe->addr));
-	if (buf->reserved0 || buf->reserved1)
+	buf = ublk_sqe_addr_to_auto_buf_reg(READ_ONCE(cmd->sqe->addr));
+
+	if (buf.reserved0 || buf.reserved1)
 		return -EINVAL;
-	if (buf->flags & ~UBLK_AUTO_BUF_REG_F_MASK)
+
+	if (buf.flags & ~UBLK_AUTO_BUF_REG_F_MASK)
 		return -EINVAL;
+	io->buf.auto_reg = buf;
 	return 0;
 }
 
@@ -3115,25 +3018,17 @@ static void ublk_clear_auto_buf_reg(struct ublk_io *io,
 		 * responsibility for unregistering the buffer, otherwise
 		 * this ublk request gets stuck.
 		 */
-		if (buf_idx &&
-		    io->buf_ctx_handle == io_uring_cmd_ctx_handle(cmd))
+		if (io->buf_ctx_handle == io_uring_cmd_ctx_handle(cmd))
 			*buf_idx = io->buf.auto_reg.index;
 	}
 }
 
-static inline void ublk_apply_io_buf(const struct ublk_device *ub,
-				     struct ublk_io *io,
-				     struct io_uring_cmd *cmd,
-				     unsigned long buf_addr,
-				     const struct ublk_auto_buf_reg *auto_buf,
-				     u16 *buf_idx)
+static int ublk_handle_auto_buf_reg(struct ublk_io *io,
+				    struct io_uring_cmd *cmd,
+				    u16 *buf_idx)
 {
-	if (ublk_dev_support_auto_buf_reg(ub)) {
-		ublk_clear_auto_buf_reg(io, cmd, buf_idx);
-		io->buf.auto_reg = *auto_buf;
-	} else {
-		io->buf.addr = buf_addr;
-	}
+	ublk_clear_auto_buf_reg(io, cmd, buf_idx);
+	return ublk_set_auto_buf_reg(io, cmd);
 }
 
 /* Once we return, `io->req` can't be used any more */
@@ -3150,12 +3045,18 @@ ublk_fill_io_cmd(struct ublk_io *io, struct io_uring_cmd *cmd)
 	return req;
 }
 
-/*
- * Call before ublk_fill_io_cmd() publishes @cmd in io->cmd: a control-path
- * cancel may complete any command found there, and io_uring_cmd_done() only
- * takes it off the cancelable list if it is marked already. The handlers
- * hold uring_lock, so marking takes no lock.
- */
+static inline int
+ublk_config_io_buf(const struct ublk_device *ub, struct ublk_io *io,
+		   struct io_uring_cmd *cmd, unsigned long buf_addr,
+		   u16 *buf_idx)
+{
+	if (ublk_dev_support_auto_buf_reg(ub))
+		return ublk_handle_auto_buf_reg(io, cmd, buf_idx);
+
+	io->buf.addr = buf_addr;
+	return 0;
+}
+
 static inline void ublk_prep_cancel(struct io_uring_cmd *cmd,
 				    unsigned int issue_flags,
 				    struct ublk_queue *ubq, unsigned int tag)
@@ -3169,8 +3070,6 @@ static inline void ublk_prep_cancel(struct io_uring_cmd *cmd,
 	pdu->ubq = ubq;
 	pdu->tag = tag;
 	io_uring_cmd_mark_cancelable(cmd, issue_flags);
-	/* pairs with the cancel loading cmd from io->cmd, then cmd->flags */
-	smp_wmb();
 }
 
 static void ublk_io_release(void *priv)
@@ -3275,9 +3174,6 @@ static int ublk_check_fetch_buf(const struct ublk_device *ub, __u64 buf_addr)
 static int __ublk_fetch(struct io_uring_cmd *cmd, struct ublk_device *ub,
 			struct ublk_io *io, u16 q_id)
 {
-	if (test_bit(UB_STATE_STOPPING, &ub->state))
-		return UBLK_IO_RES_ABORT;
-
 	/* UBLK_IO_FETCH_REQ is only allowed before dev is setup */
 	if (ublk_dev_ready(ub))
 		return -EBUSY;
@@ -3301,7 +3197,6 @@ static int __ublk_fetch(struct io_uring_cmd *cmd, struct ublk_device *ub,
 static int ublk_fetch(struct io_uring_cmd *cmd, struct ublk_device *ub,
 		      struct ublk_io *io, __u64 buf_addr, u16 q_id)
 {
-	struct ublk_auto_buf_reg auto_buf;
 	int ret;
 
 	/*
@@ -3310,13 +3205,11 @@ static int ublk_fetch(struct io_uring_cmd *cmd, struct ublk_device *ub,
 	 * FETCH, so it is fine even for IO_URING_F_NONBLOCK.
 	 */
 	mutex_lock(&ub->mutex);
-	ret = ublk_validate_io_buf(ub, cmd, &auto_buf);
+	ret = __ublk_fetch(cmd, ub, io, q_id);
 	if (!ret)
-		ret = __ublk_fetch(cmd, ub, io, q_id);
-	if (!ret) {
-		ublk_apply_io_buf(ub, io, cmd, buf_addr, &auto_buf, NULL);
+		ret = ublk_config_io_buf(ub, io, cmd, buf_addr, NULL);
+	if (!ret)
 		ublk_mark_io_ready(ub, q_id, io);
-	}
 	mutex_unlock(&ub->mutex);
 	return ret;
 }
@@ -3421,11 +3314,11 @@ static int ublk_ch_uring_cmd_local(struct io_uring_cmd *cmd,
 		ret = ublk_check_fetch_buf(ub, addr);
 		if (ret)
 			goto out;
-		/* before ublk_fetch() publishes io->cmd, see ublk_prep_cancel() */
-		ublk_prep_cancel(cmd, issue_flags, ubq, tag);
 		ret = ublk_fetch(cmd, ub, io, addr, q_id);
 		if (ret)
-			goto out_done;
+			goto out;
+
+		ublk_prep_cancel(cmd, issue_flags, ubq, tag);
 		return -EIOCBQUEUED;
 	}
 
@@ -3459,19 +3352,13 @@ static int ublk_ch_uring_cmd_local(struct io_uring_cmd *cmd,
 	case UBLK_IO_REGISTER_IO_BUF:
 		return ublk_daemon_register_io_buf(cmd, ub, q_id, tag, io, addr,
 						   issue_flags);
-	case UBLK_IO_COMMIT_AND_FETCH_REQ: {
-		struct ublk_auto_buf_reg auto_buf;
-
+	case UBLK_IO_COMMIT_AND_FETCH_REQ:
 		ret = ublk_check_commit_and_fetch(ub, io, addr);
 		if (ret)
 			goto out;
-		ret = ublk_validate_io_buf(ub, cmd, &auto_buf);
-		if (ret)
-			goto out;
 		io->res = result;
-		ublk_prep_cancel(cmd, issue_flags, ubq, tag);
 		req = ublk_fill_io_cmd(io, cmd);
-		ublk_apply_io_buf(ub, io, cmd, addr, &auto_buf, &buf_idx);
+		ret = ublk_config_io_buf(ub, io, cmd, addr, &buf_idx);
 		if (buf_idx != UBLK_INVALID_BUF_IDX)
 			io_buffer_unregister_bvec(cmd, buf_idx, issue_flags);
 		compl = ublk_need_complete_req(ub, io);
@@ -3480,32 +3367,30 @@ static int ublk_ch_uring_cmd_local(struct io_uring_cmd *cmd,
 			req->__sector = addr;
 		if (compl)
 			__ublk_complete_rq(req, io, ublk_dev_need_map_io(ub), NULL);
+
+		if (ret)
+			goto out;
 		break;
-	}
 	case UBLK_IO_NEED_GET_DATA:
 		/*
 		 * ublk_get_data() may fail and fallback to requeue, so keep
 		 * uring_cmd active first and prepare for handling new requeued
 		 * request
 		 */
-		ublk_prep_cancel(cmd, issue_flags, ubq, tag);
 		req = ublk_fill_io_cmd(io, cmd);
-		io->buf.addr = addr;
+		ret = ublk_config_io_buf(ub, io, cmd, addr, NULL);
+		WARN_ON_ONCE(ret);
 		if (likely(ublk_get_data(ubq, io, req))) {
 			__ublk_prep_compl_io_cmd(io, req);
-			ret = UBLK_IO_RES_OK;
-			goto out_done;
+			return UBLK_IO_RES_OK;
 		}
 		break;
 	default:
 		goto out;
 	}
+	ublk_prep_cancel(cmd, issue_flags, ubq, tag);
 	return -EIOCBQUEUED;
 
- out_done:
-	/* marked cancelable: complete through io_uring_cmd_done() */
-	io_uring_cmd_done(cmd, ret, issue_flags);
-	return -EIOCBQUEUED;
  out:
 	pr_devel("%s: complete: cmd op %d, tag %d ret %x io_flags %x\n",
 			__func__, cmd_op, tag, ret, io ? io->flags : 0);
@@ -3793,11 +3678,11 @@ static int ublk_batch_commit_io(struct ublk_queue *ubq,
 	ret = ublk_batch_commit_io_check(ubq, io, &buf);
 	if (!ret) {
 		io->res = elem->result;
+		io->buf = buf;
 		req = ublk_fill_io_cmd(io, data->cmd);
 
 		if (auto_reg)
 			ublk_clear_auto_buf_reg(io, data->cmd, &buf_idx);
-		io->buf = buf;
 		compl = ublk_need_complete_req(data->ub, io);
 	}
 	ublk_io_unlock(io);
@@ -3891,15 +3776,6 @@ static int ublk_batch_attach(struct ublk_queue *ubq,
 	bool free = false;
 	struct ublk_uring_cmd_pdu *pdu = ublk_get_uring_cmd_pdu(data->cmd);
 
-	/*
-	 * Mark it cancelable before linking it into fcmd_head, where a cancel
-	 * from the control path can take and complete it: see
-	 * ublk_prep_cancel(). evts_lock orders the mark before the link.
-	 */
-	pdu->ubq = ubq;
-	pdu->fcmd = fcmd;
-	io_uring_cmd_mark_cancelable(fcmd->cmd, data->issue_flags);
-
 	spin_lock(&ubq->evts_lock);
 	if (unlikely(ubq->force_abort || ubq->canceling)) {
 		free = true;
@@ -3910,11 +3786,13 @@ static int ublk_batch_attach(struct ublk_queue *ubq,
 	spin_unlock(&ubq->evts_lock);
 
 	if (unlikely(free)) {
-		/* off the cancelable list first, then nothing can see fcmd */
-		io_uring_cmd_done(data->cmd, -ENODEV, data->issue_flags);
 		ublk_batch_free_fcmd(fcmd);
-		return -EIOCBQUEUED;
+		return -ENODEV;
 	}
+
+	pdu->ubq = ubq;
+	pdu->fcmd = fcmd;
+	io_uring_cmd_mark_cancelable(fcmd->cmd, data->issue_flags);
 
 	if (!new_fcmd)
 		goto out;
@@ -3923,12 +3801,9 @@ static int ublk_batch_attach(struct ublk_queue *ubq,
 	 * If the two fetch commands are originated from same io_ring_ctx,
 	 * run batch dispatch directly. Otherwise, schedule task work for
 	 * doing it.
-	 *
-	 * Use data->cmd, not fcmd->cmd: once fcmd is linked and not active,
-	 * a cancel from the control path may complete and free it.
 	 */
 	if (io_uring_cmd_ctx_handle(new_fcmd->cmd) ==
-			io_uring_cmd_ctx_handle(data->cmd)) {
+			io_uring_cmd_ctx_handle(fcmd->cmd)) {
 		data->cmd = new_fcmd->cmd;
 		ublk_batch_dispatch(ubq, data, new_fcmd);
 	} else {
@@ -4437,27 +4312,21 @@ static bool ublk_validate_user_pid(struct ublk_device *ub, pid_t ublksrv_pid)
 	return ub->ublksrv_tgid == ublksrv_pid;
 }
 
-static bool ublk_dev_ready_or_stopping(const struct ublk_device *ub)
-{
-	return ublk_dev_ready(ub) || test_bit(UB_STATE_STOPPING, &ub->state);
-}
-
 /*
- * Wait until all queues have fetched their I/O commands, or STOP_DEV set
- * UB_STATE_STOPPING, and return with ub->mutex held. The queues stay
- * canceling if this round saw a cancel, see ublk_queue_reset_io_flags().
- * Ready may regress between wakeup and mutex_lock() (F_BATCH UNPREP,
- * daemon death), so re-check it under the mutex and wait again.
+ * Wait until all queues have fetched their I/O commands, and return with
+ * ub->mutex held and readiness guaranteed: then every queue's ->canceling
+ * is cleared. Ready may regress between wakeup and mutex_lock() (F_BATCH
+ * UNPREP, daemon death), so re-check it under the mutex and wait again.
  */
 static int ublk_wait_dev_ready_and_lock(struct ublk_device *ub)
 {
 	while (true) {
 		if (wait_var_event_interruptible(&ub->nr_queue_ready,
-						 ublk_dev_ready_or_stopping(ub)))
+						 ublk_dev_ready(ub)))
 			return -EINTR;
 
 		mutex_lock(&ub->mutex);
-		if (ublk_dev_ready_or_stopping(ub))
+		if (ublk_dev_ready(ub))
 			return 0;
 		mutex_unlock(&ub->mutex);
 	}
@@ -4555,10 +4424,6 @@ static int ublk_ctrl_start_dev(struct ublk_device *ub,
 	if (ub->dev_info.state == UBLK_S_DEV_LIVE ||
 	    test_bit(UB_STATE_USED, &ub->state)) {
 		ret = -EEXIST;
-		goto out_unlock;
-	}
-	if (test_bit(UB_STATE_STOPPING, &ub->state)) {
-		ret = -EBUSY;
 		goto out_unlock;
 	}
 

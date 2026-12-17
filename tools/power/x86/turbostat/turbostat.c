@@ -2031,11 +2031,8 @@ const struct dirent *pmt_diriter_begin(struct pmt_diriter_t *iter, const char *p
 			return NULL;
 
 		num_names = scandir(pmt_root_path, &iter->namelist, pmt_telemdir_filter, pmt_telemdir_sort);
-		if (num_names == -1) {
-			closedir(iter->dir);
-			iter->dir = NULL;
+		if (num_names == -1)
 			return NULL;
-		}
 	}
 
 	iter->current_name_idx = 0;
@@ -2063,10 +2060,8 @@ void pmt_diriter_remove(struct pmt_diriter_t *iter)
 	iter->num_names = 0;
 	iter->current_name_idx = 0;
 
-	if (iter->dir) {
-		closedir(iter->dir);
-		iter->dir = NULL;
-	}
+	closedir(iter->dir);
+	iter->dir = NULL;
 }
 
 unsigned int pmt_counter_get_width(const struct pmt_counter *p)
@@ -5897,7 +5892,7 @@ void free_fd_msr(void)
 	if (!msr_counter_info)
 		return;
 
-	for (int cpu = 0; cpu <= topo.max_cpu_num; ++cpu) {
+	for (int cpu = 0; cpu < topo.max_cpu_num; ++cpu) {
 		if (msr_counter_info[cpu].fd_perf != -1)
 			close(msr_counter_info[cpu].fd_perf);
 	}
@@ -6337,35 +6332,33 @@ int for_all_proc_cpus(int (func) (int))
 
 #define PATH_EFFECTIVE_CPUS	"/sys/fs/cgroup/cpuset.cpus.effective"
 
-static char *cpu_effective_str;
+static char cpu_effective_str[1024];
 
 static int update_effective_str(bool startup)
 {
 	FILE *fp;
-	char *buf = NULL;
-	size_t size = 0;
+	char *pos;
+	char buf[1024];
 	int ret;
 
-	if (!cpu_effective_str && !startup)
+	if (cpu_effective_str[0] == '\0' && !startup)
 		return 0;
 
 	fp = fopen(PATH_EFFECTIVE_CPUS, "r");
 	if (!fp)
 		return 0;
 
-	if (getline(&buf, &size, fp) < 0)
+	pos = fgets(buf, 1024, fp);
+	if (!pos)
 		err(1, "%s: file read failed", PATH_EFFECTIVE_CPUS);
 
 	fclose(fp);
 
-	ret = cpu_effective_str ? strcmp(cpu_effective_str, buf) : 1;
-	if (!ret) {
-		free(buf);
+	ret = strncmp(cpu_effective_str, buf, 1024);
+	if (!ret)
 		return 0;
-	}
 
-	free(cpu_effective_str);
-	cpu_effective_str = buf;
+	strncpy(cpu_effective_str, buf, 1024);
 	return 1;
 }
 
@@ -8557,16 +8550,13 @@ end:
 	return ret;
 }
 
-int initialize_cpu_set_from_sysfs(cpu_set_t *cpu_set, const char *sysfs_path,
-				  const char *sysfs_file)
+char cpuset_buf[1024];
+int initialize_cpu_set_from_sysfs(cpu_set_t *cpu_set, char *sysfs_path, char *sysfs_file)
 {
 	FILE *fp;
-	char *cpuset_buf = NULL;
-	size_t size = 0;
 	char path[128];
-	int ret = -1;
 
-	if (snprintf(path, sizeof(path), "%s/%s", sysfs_path, sysfs_file) >= (int)sizeof(path))
+	if (snprintf(path, 128, "%s/%s", sysfs_path, sysfs_file) > 128)
 		err(-1, "%s %s", sysfs_path, sysfs_file);
 
 	fp = fopen(path, "r");
@@ -8574,20 +8564,19 @@ int initialize_cpu_set_from_sysfs(cpu_set_t *cpu_set, const char *sysfs_path,
 		warn("open %s", path);
 		return -1;
 	}
-	if (getline(&cpuset_buf, &size, fp) < 0) {
+	if (fread(cpuset_buf, sizeof(char), 1024, fp) == 0) {
 		warn("read %s", sysfs_path);
-		goto out;
+		goto err;
 	}
 	if (parse_cpu_str(cpuset_buf, cpu_set, cpu_possible_setsize)) {
-		warnx("%s: cpu str malformat %s\n", sysfs_path, cpuset_buf);
-		goto out;
+		warnx("%s: cpu str malformat %s\n", sysfs_path, cpu_effective_str);
+		goto err;
 	}
-	ret = 0;
+	return 0;
 
-out:
+err:
 	fclose(fp);
-	free(cpuset_buf);
-	return ret;
+	return -1;
 }
 
 void print_cpu_set(char *s, cpu_set_t *set)
@@ -9503,10 +9492,8 @@ void perf_l2_init(void)
 				free_fd_l2_percpu();
 				return;
 			}
-		} else {
-			warn("%s: cpu%d: type %d: Update kernel perf support or use \"--hide L2MRPS,L2%%hit\" or \"--hide cache\" or \"--no-perf\"", __func__, cpu, cpus[cpu].type);
-			return;
-		}
+		} else
+			err(-1, "%s: cpu%d: type %d", __func__, cpu, cpus[cpu].type);
 	}
 	BIC_PRESENT(BIC_L2_MRPS);
 	BIC_PRESENT(BIC_L2_HIT);
@@ -10429,7 +10416,7 @@ void pmt_init(void)
 		mod_num = 0;	/* Relative module number for current PMT file. */
 
 		/* Open the counter for each CPU. */
-		for (cpu_num = 0; cpu_num <= topo.max_cpu_num;) {
+		for (cpu_num = 0; cpu_num < topo.max_cpu_num;) {
 
 			if (cpu_is_not_allowed(cpu_num))
 				goto next_loop_iter;
@@ -10658,11 +10645,10 @@ int add_counter(unsigned int msr_num, char *path, char *name,
 				fprintf(stderr, "%s: %s FOUND\n", __func__, name);
 			break;
 		}
-		if (sys.added_thread_counters >= MAX_ADDED_THREAD_COUNTERS) {
+		if (sys.added_thread_counters++ >= MAX_ADDED_THREAD_COUNTERS) {
 			warnx("ignoring thread counter %s", name);
 			return -1;
 		}
-		sys.added_thread_counters++;
 		break;
 	case SCOPE_CORE:
 		msrp = find_msrp_by_name(sys.cp, name);
@@ -10671,11 +10657,10 @@ int add_counter(unsigned int msr_num, char *path, char *name,
 				fprintf(stderr, "%s: %s FOUND\n", __func__, name);
 			break;
 		}
-		if (sys.added_core_counters >= MAX_ADDED_CORE_COUNTERS) {
+		if (sys.added_core_counters++ >= MAX_ADDED_CORE_COUNTERS) {
 			warnx("ignoring core counter %s", name);
 			return -1;
 		}
-		sys.added_core_counters++;
 		break;
 	case SCOPE_PACKAGE:
 		msrp = find_msrp_by_name(sys.pp, name);
@@ -10684,11 +10669,10 @@ int add_counter(unsigned int msr_num, char *path, char *name,
 				fprintf(stderr, "%s: %s FOUND\n", __func__, name);
 			break;
 		}
-		if (sys.added_package_counters >= MAX_ADDED_PACKAGE_COUNTERS) {
+		if (sys.added_package_counters++ >= MAX_ADDED_PACKAGE_COUNTERS) {
 			warnx("ignoring package counter %s", name);
 			return -1;
 		}
-		sys.added_package_counters++;
 		break;
 	default:
 		warnx("ignoring counter %s with unknown scope", name);

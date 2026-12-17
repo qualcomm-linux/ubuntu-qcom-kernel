@@ -1275,9 +1275,9 @@ int iris_set_ltr_count_gen2(struct iris_inst *inst, enum platform_inst_fw_cap_ty
 	if (!ltr_count)
 		return -EINVAL;
 
-	if (inst->hfi_rc_type != HFI_RC_CBR_VFR &&
-	    inst->hfi_rc_type != HFI_RC_CBR_CFR &&
-	    inst->hfi_rc_type != HFI_RC_OFF) {
+	if (inst->hfi_rc_type == HFI_RC_CBR_VFR ||
+	    inst->hfi_rc_type == HFI_RC_CBR_CFR ||
+	    inst->hfi_rc_type == HFI_RC_OFF) {
 		inst->fw_caps[LTR_COUNT].value = 0;
 		return -EINVAL;
 	}
@@ -1588,25 +1588,6 @@ int iris_set_slice_count(struct iris_inst *inst, enum platform_inst_fw_cap_type 
 					     iris_get_port_info(inst, cap_id),
 					     HFI_PAYLOAD_U32,
 					     &hfi_value, sizeof(u32));
-}
-
-int iris_set_time_delta_based_rc(struct iris_inst *inst, enum platform_inst_fw_cap_type cap_id)
-{
-	const struct iris_hfi_session_ops *hfi_ops = inst->hfi_session_ops;
-	u32 hfi_id = inst->fw_caps[cap_id].hfi_id;
-	u32 value = inst->fw_caps[cap_id].value;
-
-	/*
-	 * Disable time-delta-based rate control (value = 0).
-	 * This overrides the firmware's default (enabled), ensuring the
-	 * firmware uses the configured bitrate target rather than calculating
-	 * bitrate from frame timing.
-	 */
-	return hfi_ops->session_set_property(inst, hfi_id,
-					     HFI_HOST_FLAGS_NONE,
-					     iris_get_port_info(inst, cap_id),
-					     HFI_PAYLOAD_U32,
-					     &value, sizeof(u32));
 }
 
 int iris_set_properties(struct iris_inst *inst, u32 plane)

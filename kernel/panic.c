@@ -306,7 +306,7 @@ atomic_t panic_cpu = ATOMIC_INIT(PANIC_CPU_INVALID);
 atomic_t panic_redirect_cpu = ATOMIC_INIT(PANIC_CPU_INVALID);
 
 #if defined(CONFIG_SMP) && defined(CONFIG_CRASH_DUMP)
-static char panic_force_buf[PANIC_MSG_BUFSZ];
+static char *panic_force_buf;
 
 static int __init panic_force_cpu_setup(char *str)
 {
@@ -324,6 +324,17 @@ static int __init panic_force_cpu_setup(char *str)
 	return 0;
 }
 early_param("panic_force_cpu", panic_force_cpu_setup);
+
+static int __init panic_force_cpu_late_init(void)
+{
+	if (panic_force_cpu < 0)
+		return 0;
+
+	panic_force_buf = kmalloc(PANIC_MSG_BUFSZ, GFP_KERNEL);
+
+	return 0;
+}
+late_initcall(panic_force_cpu_late_init);
 
 static void do_panic_on_target_cpu(void *info)
 {
@@ -359,16 +370,15 @@ int __weak panic_smp_redirect_cpu(int target_cpu, void *msg)
  * for the crash kernel to function correctly. This function redirects
  * panic handling to the CPU specified via the panic_force_cpu= boot parameter.
  *
- * Returns true when this CPU must stop: the panic was redirected or is
- * already running on another CPU.
- * Returns false when panic() should proceed on this CPU.
+ * Returns false if panic should proceed on current CPU.
+ * Returns true if panic was redirected.
  */
 __printf(1, 0)
 static bool panic_try_force_cpu(const char *fmt, va_list args)
 {
 	int this_cpu = raw_smp_processor_id();
 	int old_cpu = PANIC_CPU_INVALID;
-	va_list ap;
+	const char *msg;
 
 	/* Feature not enabled via boot parameter */
 	if (panic_force_cpu < 0)
@@ -385,27 +395,27 @@ static bool panic_try_force_cpu(const char *fmt, va_list args)
 		return false;
 	}
 
-	/*
-	 * Don't redirect when a panic is already in progress. Stop this
-	 * CPU when it's another one, proceed when it's this one.
-	 */
+	/* Another panic already in progress */
 	if (panic_in_progress())
-		return panic_on_other_cpu();
+		return false;
 
 	/*
-	 * Only one CPU can do the redirection. Others should go offline.
-	 * Continue with panic() when we already tried the redirection
-	 * from this CPU before, for example via nmi_panic().
+	 * Only one CPU can do the redirect. Use atomic cmpxchg to ensure
+	 * we don't race with another CPU also trying to redirect.
 	 */
 	if (!atomic_try_cmpxchg(&panic_redirect_cpu, &old_cpu, this_cpu))
-		return old_cpu != this_cpu;
+		return false;
 
 	/*
-	 * Do not consume args, the caller reuses them if we fail.
+	 * Use dynamically allocated buffer if available, otherwise
+	 * fall back to static message for early boot panics or allocation failure.
 	 */
-	va_copy(ap, args);
-	vsnprintf(panic_force_buf, PANIC_MSG_BUFSZ, fmt, ap);
-	va_end(ap);
+	if (panic_force_buf) {
+		vsnprintf(panic_force_buf, PANIC_MSG_BUFSZ, fmt, args);
+		msg = panic_force_buf;
+	} else {
+		msg = "Redirected panic (buffer unavailable)";
+	}
 
 	console_verbose();
 	bust_spinlocks(1);
@@ -420,7 +430,7 @@ static bool panic_try_force_cpu(const char *fmt, va_list args)
 		dump_stack();
 	}
 
-	if (panic_smp_redirect_cpu(panic_force_cpu, panic_force_buf) != 0) {
+	if (panic_smp_redirect_cpu(panic_force_cpu, (void *)msg) != 0) {
 		atomic_set(&panic_redirect_cpu, PANIC_CPU_INVALID);
 		pr_warn("panic: failed to redirect to CPU %d, continuing on CPU %d\n",
 			panic_force_cpu, this_cpu);
@@ -492,35 +502,17 @@ bool panic_on_other_cpu(void)
 EXPORT_SYMBOL(panic_on_other_cpu);
 
 /*
- * A variant of panic() called from NMI context. The panic is first
- * redirected to the CPU requested via panic_force_cpu=, when configured.
- * We return if we've already panicked on this CPU. If another CPU already
- * panicked, loop in nmi_panic_self_stop() which can provide architecture
- * dependent code for saving register state for crash dump.
+ * A variant of panic() called from NMI context. We return if we've already
+ * panicked on this CPU. If another CPU already panicked, loop in
+ * nmi_panic_self_stop() which can provide architecture dependent code such
+ * as saving register state for crash dump.
  */
-void nmi_panic(struct pt_regs *regs, const char *fmt, ...)
+void nmi_panic(struct pt_regs *regs, const char *msg)
 {
-	va_list args;
-
-	va_start(args, fmt);
-
-	/* Try to redirect to the requested CPU before claiming panic_cpu. */
-	if (panic_try_force_cpu(fmt, args)) {
-		/*
-		 * Mark ourselves offline so panic_other_cpus_shutdown() won't
-		 * wait for us on architectures that check num_online_cpus().
-		 */
-		set_cpu_online(raw_smp_processor_id(), false);
-		nmi_panic_self_stop(regs);
-	}
-
 	if (panic_try_start())
-		vpanic(fmt, args);
-
-	if (panic_on_other_cpu())
+		panic("%s", msg);
+	else if (panic_on_other_cpu())
 		nmi_panic_self_stop(regs);
-
-	va_end(args);
 }
 EXPORT_SYMBOL(nmi_panic);
 

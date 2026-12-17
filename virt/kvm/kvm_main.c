@@ -57,7 +57,6 @@
 
 #include "coalesced_mmio.h"
 #include "async_pf.h"
-#include "guest_memfd.h"
 #include "kvm_mm.h"
 #include "vfio.h"
 
@@ -818,16 +817,6 @@ static void kvm_mmu_notifier_invalidate_range_end(struct mmu_notifier *mn,
 
 	/* Pairs with the increment in range_start(). */
 	spin_lock(&kvm->mn_invalidate_lock);
-	kvm->gpc_invalidate_seq++;
-
-	/*
-	 * As with the MMU sequence counter and mmu_invalidate_in_progress, the
-	 * GPC sequence increase must be visible before the invalidate count
-	 * goes to zero.  Pairs with the smp_rmb() in
-	 * mmu_notifier_retry_cache().
-	 */
-	smp_wmb();
-
 	if (!WARN_ON_ONCE(!kvm->mn_active_invalidate_count))
 		--kvm->mn_active_invalidate_count;
 	wake = !kvm->mn_active_invalidate_count;
@@ -1134,7 +1123,7 @@ static struct kvm *kvm_create_vm(unsigned long type, const char *fdname)
 	rcuwait_init(&kvm->mn_memslots_update_rcuwait);
 	xa_init(&kvm->vcpu_array);
 #ifdef CONFIG_KVM_GENERIC_MEMORY_ATTRIBUTES
-	xa_init_flags(&kvm->mem_attr_array, XA_FLAGS_ACCOUNT);
+	xa_init(&kvm->mem_attr_array);
 #endif
 
 	INIT_LIST_HEAD(&kvm->gpc_list);
@@ -1759,10 +1748,10 @@ static void kvm_commit_memory_region(struct kvm *kvm,
 			kvm_destroy_dirty_bitmap(old);
 
 		/*
-		 * TODO: Drop the WARN and do the unbind() call only for MOVE
-		 * when dirty logging guest_memfd memslots is supported.  Until
-		 * then, flags-only changes on guest_memfd slots should also be
-		 * impossible; unbind the old memslot for defense-in-depth.
+		 * Unbind the guest_memfd instance as needed; the @new slot has
+		 * already created its own binding.  TODO: Drop the WARN when
+		 * dirty logging guest_memfd memslots is supported.  Until then,
+		 * flags-only changes on guest_memfd slots should be impossible.
 		 */
 		if (WARN_ON_ONCE(old->flags & KVM_MEM_GUEST_MEMFD))
 			kvm_gmem_unbind(old);
@@ -1948,16 +1937,20 @@ static int kvm_set_memslot(struct kvm *kvm,
 	}
 
 	r = kvm_prepare_memory_region(kvm, old, new, change);
-	if (r)
-		goto err;
-
-	if (change == KVM_MR_CREATE && (new->flags & KVM_MEM_GUEST_MEMFD)) {
-		r = kvm_gmem_commit_memory_region(kvm, new);
-		if (r) {
-			kvm_arch_free_memslot(kvm, new);
-			kvm_destroy_dirty_bitmap(new);
-			goto err;
+	if (r) {
+		/*
+		 * For DELETE/MOVE, revert the above INVALID change.  No
+		 * modifications required since the original slot was preserved
+		 * in the inactive slots.  Changing the active memslots also
+		 * release slots_arch_lock.
+		 */
+		if (change == KVM_MR_DELETE || change == KVM_MR_MOVE) {
+			kvm_activate_memslot(kvm, invalid_slot, old);
+			kfree(invalid_slot);
+		} else {
+			mutex_unlock(&kvm->slots_arch_lock);
 		}
+		return r;
 	}
 
 	/*
@@ -1990,20 +1983,6 @@ static int kvm_set_memslot(struct kvm *kvm,
 	kvm_commit_memory_region(kvm, old, new, change);
 
 	return 0;
-
-err:
-	/*
-	 * For DELETE/MOVE, revert the above INVALID change.  No modifications
-	 * required since the original slot was preserved in the inactive slots.
-	 * Changing the active memslots also release slots_arch_lock.
-	 */
-	if (change == KVM_MR_DELETE || change == KVM_MR_MOVE) {
-		kvm_activate_memslot(kvm, invalid_slot, old);
-		kfree(invalid_slot);
-	} else {
-		mutex_unlock(&kvm->slots_arch_lock);
-	}
-	return r;
 }
 
 static bool kvm_check_memslot_overlap(struct kvm_memslots *slots, int id,
@@ -2132,30 +2111,21 @@ static int kvm_set_memory_region(struct kvm *kvm,
 	new->npages = npages;
 	new->flags = mem->flags;
 	new->userspace_addr = mem->userspace_addr;
-	if (change == KVM_MR_CREATE && (mem->flags & KVM_MEM_GUEST_MEMFD)) {
-		r = kvm_gmem_prepare_memory_region(kvm, new, mem->guest_memfd,
-						   mem->guest_memfd_offset);
+	if (mem->flags & KVM_MEM_GUEST_MEMFD) {
+		r = kvm_gmem_bind(kvm, new, mem->guest_memfd, mem->guest_memfd_offset);
 		if (r)
 			goto out;
 	}
 
 	r = kvm_set_memslot(kvm, old, new, change);
-
-	/*
-	 * Drop the reference to the gmem file, even on success.  The file pins
-	 * KVM, not the other way 'round.  Active bindings are invalidated if
-	 * the file is closed before memslots are destroyed.
-	 */
-#ifdef CONFIG_KVM_GUEST_MEMFD
-	if (change == KVM_MR_CREATE && (mem->flags & KVM_MEM_GUEST_MEMFD))
-		fput(new->gmem.file);
-#endif
-
 	if (r)
-		goto out;
+		goto out_unbind;
 
 	return 0;
 
+out_unbind:
+	if (mem->flags & KVM_MEM_GUEST_MEMFD)
+		kvm_gmem_unbind(new);
 out:
 	kfree(new);
 	return r;
@@ -2483,35 +2453,13 @@ bool kvm_range_has_memory_attributes(struct kvm *kvm, gfn_t start, gfn_t end,
 		return (kvm_get_memory_attributes(kvm, start) & mask) == attrs;
 
 	guard(rcu)();
+	if (!attrs)
+		return !xas_find(&xas, end - 1);
 
-	/*
-	 * Lookup the entry for each index instead of iterating over the xarray
-	 * as KVM deletes/nullifies entries to represent "no attributes", and
-	 * the xas index is effectively invalid when no entry is found.  I.e.
-	 * matching non-zero attributes for *every* entry effectively requires
-	 * a manually lookup for each index.
-	 *
-	 * Skip pre-allocated, reserved entries, or restart the lookup if the
-	 * xarray was concurrently modified, via xas_retry() ("retry" means the
-	 * entry holds an internal xarray value, i.e. is either invalid or NULL
-	 * from the caller's perspective).
-	 *
-	 * Use xas_next() when looking for non-zero attributes to optimize for
-	 * the case where the start of the range (or the entire range) doesn't
-	 * have any attributes, as xas_next() returns literally the next entry,
-	 * whereas xas_next_entry() returns the next non-NULL entry (bounded by
-	 * a maximum index).
-	 */
 	for (index = start; index < end; index++) {
 		do {
-			entry = attrs ? xas_next(&xas) :
-					xas_next_entry(&xas, end - 1);
+			entry = xas_next(&xas);
 		} while (xas_retry(&xas, entry));
-
-		if (!entry)
-			return !attrs;
-
-		WARN_ON_ONCE(!xa_to_value(entry));
 
 		if (xas.xa_index != index ||
 		    (xa_to_value(entry) & mask) != attrs)
