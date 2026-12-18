@@ -20,6 +20,7 @@
 #include <dt-bindings/power/qcom,rpmhpd.h>
 #include <dt-bindings/soc/qcom,rpmh-rsc.h>
 #include <dt-bindings/soc/qcom,gpr.h>
+#include <dt-bindings/thermal/qcom,pas.h>
 #include <dt-bindings/thermal/thermal.h>
 
 / {
@@ -3739,6 +3740,8 @@
 			qcom,smem-states = <&cdsp_smp2p_out 0>;
 			qcom,smem-state-names = "stop";
 
+			#cooling-cells = <3>;
+
 			status = "disabled";
 
 			glink-edge {
@@ -3796,14 +3799,6 @@
 						dma-coherent;
 					};
 				};
-			};
-
-			cooling {
-				compatible = "qcom,qmi-cooling-cdsp";
-					cdsp_sw: cdsp_sw {
-						label = "cdsp_sw";
-						#cooling-cells = <2>;
-					};
 			};
 		};
 
@@ -5413,6 +5408,8 @@
 		};
 
 		q6-hvx-thermal {
+			polling-delay-passive = <200>;
+
 			thermal-sensors = <&tsens0 10>;
 
 			trips {
@@ -5432,8 +5429,8 @@
 			cooling-maps {
 				map0 {
 					trip = <&q6_hvx_alert0>;
-					cooling-device = <&cdsp_sw
-							THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					cooling-device = <&remoteproc_cdsp QCOM_TMD_CDSP_SW
+							 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 				};
 			};
 		};
