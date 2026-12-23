@@ -46,6 +46,12 @@ ifneq ($(do_skip_checks),true)
 	python3 debian/scripts/misc/annotations -f $(CURDIR)/$(DEBIAN)/config/annotations \
 		--arch $(arch) --flavour $* --check $(build_dir)/.config
 endif
+ifeq ($(do_debug_config),true)
+	ARCH=$(build_arch) CROSS_COMPILE=$(CROSS_COMPILE) \
+		$(SHELL) scripts/kconfig/merge_config.sh -m -O $(build_dir) \
+		$(build_dir)/.config $(debug_config)
+	$(kmake) O=$(build_dir) $(conc_level) olddefconfig
+endif
 	$(stamp)
 
 # Used by developers as a shortcut to prepare a tree for compilation.

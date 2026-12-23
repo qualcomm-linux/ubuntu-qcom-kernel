@@ -20,3 +20,6 @@ do_dtbs		= true
 do_dtbs_version	= true
 do_dtbs_provenance = true
 dtb_provenance_vendor = qcom
+
+do_debug_config	= true
+debug_config	= $(CURDIR)/kernel/configs/debug.config
