@@ -1489,7 +1489,7 @@
 				 <0>,
 				 <0>,
 				 <0>,
-				 <0>,
+				 <&pcie_phy>,
 				 <0>;
 			power-domains = <&rpmpd RPMPD_VDDCX>;
 			#clock-cells = <1>;
@@ -1715,7 +1715,7 @@
 
 		pcie: pcie@45e8000 {
 			device_type = "pci";
-			compatible = "qcom,shikra-pcie";
+			compatible = "qcom,shikra-pcie", "qcom,pcie-sm8550";
 			reg = <0x0 0x045e8000 0x0 0x3000>,
 			      <0x0 0x60000000 0x0 0xf1d>,
 			      <0x0 0x60000f20 0x0 0xa8>,
@@ -1777,7 +1777,7 @@
 				      "bus_master",
 				      "bus_slave",
 				      "slave_q2a",
-				      "ddrss_memnoc_pcie",
+				      "ddrss_sf_tbu",
 				      "tile",
 				      "qmip_pcie_ahb";
 
@@ -1800,6 +1800,7 @@
 
 			power-domains = <&gcc GCC_PCIE_GDSC>;
 
+			/* Controller supports Gen3, but PHY is limited to Gen2 */
 			max-link-speed = <2>;
 
 			operating-points-v2 = <&pcie_opp_table>;
@@ -1812,7 +1813,7 @@
 				/* GEN 1 x1 */
 				opp-2500000 {
 					opp-hz = /bits/ 64 <2500000>;
-					required-opps = <&rpmpd_opp_nom>;
+					required-opps = <&rpmpd_opp_low_svs>;
 					opp-peak-kBps = <250000 1>;
 					opp-level = <1>;
 				};
@@ -1820,7 +1821,7 @@
 				/* GEN 2 x1 */
 				opp-5000000 {
 					opp-hz = /bits/ 64 <5000000>;
-					required-opps = <&rpmpd_opp_nom>;
+					required-opps = <&rpmpd_opp_low_svs>;
 					opp-peak-kBps = <500000 1>;
 					opp-level = <2>;
 				};
@@ -1842,7 +1843,7 @@
 			compatible = "qcom,shikra-qmp-gen2x1-pcie-phy";
 			reg = <0x0 0x045ee000 0x0 0x1000>;
 
-			clocks = <&gcc GCC_PCIE_AUX_CLK>,
+			clocks = <&gcc GCC_PCIE_SLEEP_CLK>,
 				 <&gcc GCC_PCIE_CFG_AHB_CLK>,
 				 <&gcc GCC_PCIE_CLKREF_EN>,
 				 <&gcc GCC_PCIE_RCHNG_PHY_CLK>,
@@ -1944,7 +1945,7 @@
 
 				opp-384000000 {
 					opp-hz = /bits/ 64 <384000000>;
-					required-opps = <&rpmpd_opp_nom>;
+					required-opps = <&rpmpd_opp_low_svs>;
 					opp-peak-kBps = <800000 300000>;
 					opp-avg-kBps = <400000 0>;
 				};
@@ -2957,7 +2958,7 @@
 
 				opp-844800000 {
 					opp-hz = /bits/ 64 <844800000>;
-					required-opps = <&rpmpd_opp_nom>;
+					required-opps = <&rpmpd_opp_low_svs>;
 					opp-peak-kBps = <6074218>;
 				};
 
@@ -3089,7 +3090,7 @@
 
 				opp-384000000 {
 					opp-hz = /bits/ 64 <384000000>;
-					required-opps = <&rpmpd_opp_nom>;
+					required-opps = <&rpmpd_opp_low_svs>;
 				};
 			};
 		};
@@ -3326,7 +3327,7 @@
 
 					opp-384000000 {
 						opp-hz = /bits/ 64 <384000000>;
-						required-opps = <&rpmpd_opp_nom>;
+						required-opps = <&rpmpd_opp_low_svs>;
 					};
 				};
 			};
@@ -3423,7 +3424,7 @@
 					      "ref";
 
 				power-domains = <&rpmpd RPMPD_VDDMX>;
-				required-opps = <&rpmpd_opp_nom>;
+				required-opps = <&rpmpd_opp_low_svs>;
 
 				#clock-cells = <1>;
 				#phy-cells = <0>;
