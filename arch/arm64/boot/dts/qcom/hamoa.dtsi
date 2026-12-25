@@ -9229,7 +9229,7 @@
 			};
 		};
 
-		apss_funnel: funnel@12080000 {
+		funnel@12080000 {
 			compatible = "arm,coresight-dynamic-funnel", "arm,primecell";
 			reg = <0x0 0x12080000 0x0 0x1000>;
 
@@ -9256,7 +9256,7 @@
 					};
 				};
 
-				port@2 {
+				apss_funnel_port2: port@2 {
 					reg = <2>;
 
 					apss_funnel_in2: endpoint {
@@ -9275,14 +9275,12 @@
 		};
 
 		funnel@13401000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb908>;
+			compatible = "arm,coresight-dynamic-funnel", "arm,primecell";
 			reg = <0x0 0x13401000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd0>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				#address-cells = <1>;
@@ -9307,14 +9305,12 @@
 		};
 
 		tmc@13409000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb961>;
+			compatible = "arm,coresight-tmc", "arm,primecell";
 			reg = <0x0 0x13409000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd0>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9334,14 +9330,12 @@
 		};
 
 		replicator@13490000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb909>;
+			compatible = "arm,coresight-dynamic-replicator", "arm,primecell";
 			reg = <0x0 0x13490000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd0>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9361,14 +9355,12 @@
 		};
 
 		replicator@134a0000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb909>;
+			compatible = "arm,coresight-dynamic-replicator", "arm,primecell";
 			reg = <0x0 0x134a0000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd0>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9388,14 +9380,12 @@
 		};
 
 		replicator@134b0000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb909>;
+			compatible = "arm,coresight-dynamic-replicator", "arm,primecell";
 			reg = <0x0 0x134b0000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd0>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9415,14 +9405,12 @@
 		};
 
 		replicator@134c0000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb909>;
+			compatible = "arm,coresight-dynamic-replicator", "arm,primecell";
 			reg = <0x0 0x134c0000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd0>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9442,14 +9430,12 @@
 		};
 
 		funnel@134d0000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb908>;
+			compatible = "arm,coresight-dynamic-funnel", "arm,primecell";
 			reg = <0x0 0x134d0000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd0>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				#address-cells = <1>;
@@ -9498,14 +9484,12 @@
 		};
 
 		funnel@13901000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb908>;
+			compatible = "arm,coresight-dynamic-funnel", "arm,primecell";
 			reg = <0x0 0x13901000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd1>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				#address-cells = <1>;
@@ -9530,14 +9514,12 @@
 		};
 
 		tmc@13909000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb961>;
+			compatible = "arm,coresight-tmc", "arm,primecell";
 			reg = <0x0 0x13909000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd1>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9557,14 +9539,12 @@
 		};
 
 		replicator@13990000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb909>;
+			compatible = "arm,coresight-dynamic-replicator", "arm,primecell";
 			reg = <0x0 0x13990000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd1>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9584,14 +9564,12 @@
 		};
 
 		replicator@139a0000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb909>;
+			compatible = "arm,coresight-dynamic-replicator", "arm,primecell";
 			reg = <0x0 0x139a0000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd1>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9611,14 +9589,12 @@
 		};
 
 		replicator@139b0000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb909>;
+			compatible = "arm,coresight-dynamic-replicator", "arm,primecell";
 			reg = <0x0 0x139b0000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd1>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9638,14 +9614,12 @@
 		};
 
 		replicator@139c0000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb909>;
+			compatible = "arm,coresight-dynamic-replicator", "arm,primecell";
 			reg = <0x0 0x139c0000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd1>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9665,14 +9639,12 @@
 		};
 
 		funnel@139d0000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb908>;
+			compatible = "arm,coresight-dynamic-funnel", "arm,primecell";
 			reg = <0x0 0x139d0000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd1>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				#address-cells = <1>;
@@ -9721,14 +9693,12 @@
 		};
 
 		cluster2_funnel_l2: funnel@13e01000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb908>;
+			compatible = "arm,coresight-dynamic-funnel", "arm,primecell";
 			reg = <0x0 0x13e01000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd2>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				#address-cells = <1>;
@@ -9753,14 +9723,12 @@
 		};
 
 		cluster2_etf: tmc@13e09000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb961>;
+			compatible = "arm,coresight-tmc", "arm,primecell";
 			reg = <0x0 0x13e09000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd2>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9780,14 +9748,12 @@
 		};
 
 		cluster2_rep_2_0: replicator@13e90000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb909>;
+			compatible = "arm,coresight-dynamic-replicator", "arm,primecell";
 			reg = <0x0 0x13e90000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd2>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9807,14 +9773,12 @@
 		};
 
 		cluster2_rep_2_1: replicator@13ea0000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb909>;
+			compatible = "arm,coresight-dynamic-replicator", "arm,primecell";
 			reg = <0x0 0x13ea0000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd2>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9834,14 +9798,12 @@
 		};
 
 		cluster2_rep_2_2: replicator@13eb0000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb909>;
+			compatible = "arm,coresight-dynamic-replicator", "arm,primecell";
 			reg = <0x0 0x13eb0000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd2>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9861,14 +9823,12 @@
 		};
 
 		cluster2_rep_2_3: replicator@13ec0000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb909>;
+			compatible = "arm,coresight-dynamic-replicator", "arm,primecell";
 			reg = <0x0 0x13ec0000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd2>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				port {
@@ -9888,14 +9848,12 @@
 		};
 
 		cluster2_funnel_l1: funnel@13ed0000 {
-			compatible = "arm,primecell";
-			arm,primecell-periphid = <0x000bb908>;
+			compatible = "arm,coresight-dynamic-funnel", "arm,primecell";
 			reg = <0x0 0x13ed0000 0x0 0x1000>;
 
 			clocks = <&aoss_qmp>;
 			clock-names = "apb_pclk";
 			power-domains = <&cluster_pd2>;
-			qcom,cpu-bound-components;
 
 			in-ports {
 				#address-cells = <1>;
